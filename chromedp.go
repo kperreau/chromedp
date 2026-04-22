@@ -799,6 +799,11 @@ func WithRuntimeDisabled() ContextOption {
 	return func(c *Context) { c.noRuntime = true }
 }
 
+// WithoutRuntimeEvents is an alias for [WithRuntimeDisabled].
+func WithoutRuntimeEvents() ContextOption {
+	return WithRuntimeDisabled()
+}
+
 // CreateBrowserContextOption is an option for the creation of a BrowserContext.
 type CreateBrowserContextOption = func(*target.CreateBrowserContextParams)
 
