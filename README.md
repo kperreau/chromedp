@@ -24,6 +24,13 @@ driver.
 [![Releases][release-status]][releases]
 [![Discord Discussion][discord-status]][discord]
 
+## About this fork
+
+This fork keeps the `WithoutRuntimeEvents()` context option from v0.16.0.
+It uses the upstream `WithRuntimeDisabled()` option to attach without enabling
+Chrome's Runtime events. See the [migration guide](docs/MIGRATION.md) for the
+changes to the Go and Chrome DevTools Protocol APIs.
+
 ## Installing
 
 Install the package with `go get`. The module needs Go 1.25 or newer. The JSON
