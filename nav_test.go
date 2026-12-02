@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -24,9 +23,9 @@ func TestNavigate(t *testing.T) {
 	defer cancel()
 
 	var urlstr, title string
-	if err := Run(ctx,
-		Location(&urlstr),
-		Title(&title),
+	if err := Do(ctx,
+		into(&urlstr, Location()),
+		into(&title, Title()),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -52,36 +51,85 @@ func TestNavigationEntries(t *testing.T) {
 		{"image.html", "#icon-brankas"},
 	}
 
-	var entries []*page.NavigationEntry
-	var index int64
-	if err := Run(ctx, NavigationEntries(&index, &entries)); err != nil {
+	history, err := Run(ctx, NavigationEntries())
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	if len(entries) != 1 {
-		t.Errorf("expected to have 1 navigation entry: got %d", len(entries))
+	if len(history.Entries) != 1 {
+		t.Errorf("expected to have 1 navigation entry: got %d", len(history.Entries))
 	}
-	if index != 0 {
-		t.Errorf("expected navigation index is 0, got: %d", index)
+	if history.CurrentIndex != 0 {
+		t.Errorf("expected navigation index is 0, got: %d", history.CurrentIndex)
 	}
 
 	expIdx, expEntries := 1, 2
 	for i, test := range tests {
-		if err := Run(ctx,
-			Navigate(testdataDir+"/"+test.file),
-			NavigationEntries(&index, &entries),
-		); err != nil {
+		if err := Do(ctx, Navigate(testdataDir+"/"+test.file)); err != nil {
 			t.Fatal(err)
 		}
-		if len(entries) != expEntries {
-			t.Errorf("test %d expected to have %d navigation entry: got %d", i, expEntries, len(entries))
+		history, err := Run(ctx, NavigationEntries())
+		if err != nil {
+			t.Fatal(err)
 		}
-		if want := int64(i + 1); index != want {
-			t.Errorf("test %d expected navigation index is %d, got: %d", i, want, index)
+		if len(history.Entries) != expEntries {
+			t.Errorf("test %d expected to have %d navigation entry: got %d", i, expEntries, len(history.Entries))
+		}
+		if want := int64(i + 1); history.CurrentIndex != want {
+			t.Errorf("test %d expected navigation index is %d, got: %d", i, want, history.CurrentIndex)
 		}
 
 		expIdx++
 		expEntries++
+	}
+}
+
+// TestNavigateLoadError checks the error of a page that does not load. A
+// program must find it with errors.Is and errors.As. The text of the error is
+// the same as in earlier versions. See the issue 793.
+func TestNavigateLoadError(t *testing.T) {
+	t.Parallel()
+
+	// Nothing listens on port 1, so the browser gets a refused connection.
+	const urlstr = "http://127.0.0.1:1/"
+	tests := map[string]func(ctx context.Context) error{
+		"Navigate": func(ctx context.Context) error {
+			return Do(ctx, Navigate(urlstr))
+		},
+		"NavigateResponse": func(ctx context.Context) error {
+			_, err := Run(ctx, NavigateResponse(urlstr))
+			return err
+		},
+		"RunResponse": func(ctx context.Context) error {
+			_, err := RunResponse(ctx, Navigate(urlstr))
+			return err
+		},
+	}
+	for name, run := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := testAllocate(t, "")
+			defer cancel()
+			err := run(ctx)
+			if err == nil {
+				t.Fatal("want a load error")
+			}
+			if !errors.Is(err, ErrPageLoad) {
+				t.Errorf("errors.Is(%q, ErrPageLoad) is false", err)
+			}
+			var loadErr *LoadError
+			ok := errors.As(err, &loadErr)
+			if !ok {
+				t.Fatalf("want a *LoadError in %q", err)
+			}
+			if !strings.HasPrefix(loadErr.ErrorText, "net::ERR_") {
+				t.Errorf("want a text with the prefix net::ERR_, got %q", loadErr.ErrorText)
+			}
+			if want := "page load error " + loadErr.ErrorText; err.Error() != want {
+				t.Errorf("want the text %q, got %q", want, err.Error())
+			}
+		})
 	}
 }
 
@@ -91,24 +139,24 @@ func TestNavigateToHistoryEntry(t *testing.T) {
 	ctx, cancel := testAllocate(t, "image.html")
 	defer cancel()
 
-	var entries []*page.NavigationEntry
-	var index int64
-	if err := Run(ctx,
-		NavigationEntries(&index, &entries),
-		Navigate(testdataDir+"/form.html"),
-	); err != nil {
+	history, err := Run(ctx, NavigationEntries())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Do(ctx, Navigate(testdataDir+"/form.html")); err != nil {
 		t.Fatal(err)
 	}
 
+	entry := history.Entries[history.CurrentIndex]
 	var title string
-	if err := Run(ctx,
-		NavigateToHistoryEntry(entries[index].ID),
-		Title(&title),
+	if err := Do(ctx,
+		NavigateToHistoryEntry(entry.ID),
+		into(&title, Title()),
 	); err != nil {
 		t.Fatal(err)
 	}
-	if title != entries[index].Title {
-		t.Errorf("expected title to be %q, instead title is %q", entries[index].Title, title)
+	if title != entry.Title {
+		t.Errorf("expected title to be %q, instead title is %q", entry.Title, title)
 	}
 }
 
@@ -119,13 +167,13 @@ func TestNavigateBack(t *testing.T) {
 	defer cancel()
 
 	var title, exptitle string
-	if err := Run(ctx,
-		Title(&exptitle),
+	if err := Do(ctx,
+		into(&exptitle, Title()),
 
 		Navigate(testdataDir+"/image.html"),
 
 		NavigateBack(),
-		Title(&title),
+		into(&title, Title()),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -142,14 +190,14 @@ func TestNavigateForward(t *testing.T) {
 	defer cancel()
 
 	var title, exptitle string
-	if err := Run(ctx,
+	if err := Do(ctx,
 		Navigate(testdataDir+"/image.html"),
-		Title(&exptitle),
+		into(&exptitle, Title()),
 
 		NavigateBack(),
 		NavigateForward(),
 
-		Title(&title),
+		into(&title, Title()),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +212,7 @@ func TestStop(t *testing.T) {
 
 	ctx, cancel := testAllocate(t, "form.html")
 	defer cancel()
-	if err := Run(ctx, Stop()); err != nil {
+	if err := Do(ctx, Stop()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -176,6 +224,11 @@ func TestReload(t *testing.T) {
 	// create test server
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(res http.ResponseWriter, req *http.Request) {
+		// Current Chrome also requests "/favicon.ico". Do not count it.
+		if req.URL.Path != "/" {
+			http.NotFound(res, req)
+			return
+		}
 		fmt.Fprintf(res, `<html>
 <head>
 	<title>Title %d</title>
@@ -190,11 +243,11 @@ func TestReload(t *testing.T) {
 	defer cancel()
 
 	var firstTitle, secondTitle string
-	if err := Run(ctx,
+	if err := Do(ctx,
 		Navigate(s.URL),
-		Title(&firstTitle),
+		into(&firstTitle, Title()),
 		Reload(),
-		Title(&secondTitle),
+		into(&secondTitle, Title()),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +266,7 @@ func TestLocation(t *testing.T) {
 	defer cancel()
 
 	var urlstr string
-	if err := Run(ctx, Location(&urlstr)); err != nil {
+	if err := Do(ctx, into(&urlstr, Location())); err != nil {
 		t.Fatal(err)
 	}
 
@@ -229,7 +282,7 @@ func TestTitle(t *testing.T) {
 	defer cancel()
 
 	var title string
-	if err := Run(ctx, Title(&title)); err != nil {
+	if err := Do(ctx, into(&title, Title())); err != nil {
 		t.Fatal(err)
 	}
 
@@ -245,23 +298,23 @@ func TestQueryIframe(t *testing.T) {
 	ctx, cancel := testAllocate(t, "iframe.html")
 	defer cancel()
 
-	var iframes, forms []*cdp.Node
-	if err := Run(ctx, Nodes(`iframe`, &iframes, ByQuery)); err != nil {
+	var iframes, forms []*Node
+	if err := Do(ctx, into(&iframes, Nodes(CSS(`iframe`)))); err != nil {
 		t.Fatal(err)
 	}
 	iframe := iframes[0]
-	if err := Run(ctx, Nodes(`#form`, &forms, ByQuery, FromNode(iframe))); err != nil {
+	if err := Do(ctx, into(&forms, Nodes(CSS(`#form`), FromNode(iframe)))); err != nil {
 		t.Fatal(err)
 	}
 	form := forms[0]
 
 	var gotFoo string
-	if err := Run(ctx,
-		WaitVisible(`#form`, ByQuery, FromNode(iframe)),
-		Text("#foo", &gotFoo, ByQuery, FromNode(form)),
+	if err := Do(ctx,
+		WaitVisible(CSS(`#form`), FromNode(iframe)),
+		into(&gotFoo, Text(CSS("#foo"), FromNode(form))),
 
-		Click("#btn1", ByQuery, FromNode(iframe)),
-		Click("#btn2", ByQuery, FromNode(form)),
+		Click(CSS("#btn1"), FromNode(iframe)),
+		Click(CSS("#btn2"), FromNode(form)),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -277,14 +330,14 @@ func TestNavigateContextTimeout(t *testing.T) {
 	defer cancel()
 
 	// Serve the page, but cancel the context almost immediately after.
-	// Navigate shouldn't block waiting for the load to finish, which may
-	// not come as the target is cancelled.
+	// Navigate must not block while it waits for the load to finish, because
+	// the load can never come when the target is canceled.
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.AfterFunc(time.Millisecond, cancel)
 	}))
 	defer s.Close()
 
-	if err := Run(ctx, Navigate(s.URL)); err != nil && err != context.Canceled {
+	if err := Do(ctx, Navigate(s.URL)); err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }
@@ -313,54 +366,55 @@ func TestNavigateWhileLoading(t *testing.T) {
 	s := httptest.NewServer(mux)
 	defer s.Close()
 
-	// First, navigate to a page that starts loading, but doesn't finish.
+	// First, navigate to a page that starts loading, but does not finish.
 	// Then, tell the server to finish loading the page.
 	// Immediately after, navigate to another page.
-	// Finally, grab the page title, which should correspond with the last
-	// page.
+	// Finally, get the page title, which must match the last page.
 	//
-	// This has caused problems in the past. Because the first page might
-	// fire its load event just as we start the second navigate, the second
-	// navigate used to get confused, either blocking forever or not waiting
-	// for the right load event (the second).
+	// This caused problems in the past. The first page can fire its load event
+	// just as we start the second navigate. Then the second navigate got
+	// confused. It blocked forever, or it did not wait for the right load
+	// event (the second).
 	var title string
-	if err := Run(ctx,
-		ActionFunc(func(ctx context.Context) error {
-			var wg sync.WaitGroup
-			wg.Add(1)
+	if err := Do(ctx,
+		Func(func(ctx context.Context, t *Target) error {
 			lctx, cancel := context.WithCancel(ctx)
-			ListenTarget(lctx, func(ev any) {
-				if ev, ok := ev.(*page.EventLifecycleEvent); ok {
-					if ev.Name == "init" {
-						cancel()
-						wg.Done()
-					}
-				}
-			})
+			defer cancel()
+			events := Events(lctx, page.LifecycleEvent)
 
-			_, _, _, _, err := page.Navigate(s.URL).Do(ctx)
+			_, err := cdp.Call(ctx, t, page.Navigate, page.NavigateParams{URL: s.URL})
+			if err != nil {
+				return err
+			}
 
-			// Make sure the Page.lifecycleEvent with the name "init" is emitted
-			// before starting the second navigate.
+			// Make sure that the Page.lifecycleEvent with the name "init" is
+			// emitted before the second navigate starts.
 			//
-			// Otherwise, it's possible that this event is emitted after the
-			// second navigate, and the second navigate will handle the wrong
-			// events. See https://github.com/chromedp/chromedp/issues/1080.
+			// Otherwise, this event can be emitted after the second navigate
+			// starts, and the second navigate handles the wrong events. See
+			// https://github.com/chromedp/chromedp/issues/1080.
 			//
 			// The implementation of responseAction() is buggy in this case.
-			// But it's hard to fix it since there is not a way to tell whether
-			// the events are from the first navigate.
+			// It is hard to fix, because there is no way to tell whether the
+			// events are from the first navigate.
 			//
-			// I (ZekeLu) will just deflake this test by making sure the second
-			// navigate won't see this event from the first navigate.
+			// ZekeLu deflakes this test by making sure that the second
+			// navigate does not see this event from the first navigate.
 			//
-			// The issue can be reproduced by commenting out the next line.
-			wg.Wait()
+			// You can reproduce the issue if you comment out the next line.
+			for ev, err := range events {
+				if err != nil {
+					return err
+				}
+				if ev.Name == "init" {
+					break
+				}
+			}
 			ch <- struct{}{}
-			return err
+			return nil
 		}),
 		Navigate(testdataDir+"/image.html"),
-		Title(&title),
+		into(&title, Title()),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -378,12 +432,12 @@ func TestNavigateWithoutWaitingForLoad(t *testing.T) {
 
 	// If we run a query without waiting for the page to load, chromedp used
 	// to panic.
-	if err := Run(ctx,
-		ActionFunc(func(ctx context.Context) error {
-			_, _, _, _, err := page.Navigate(testdataDir + "/form.html").Do(ctx)
+	if err := Do(ctx,
+		Func(func(ctx context.Context, t *Target) error {
+			_, err := cdp.Call(ctx, t, page.Navigate, page.NavigateParams{URL: testdataDir + "/form.html"})
 			return err
 		}),
-		WaitVisible(`#form`, ByID), // for form.html
+		WaitVisible(ID(`form`)), // for form.html
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -406,11 +460,11 @@ func TestNavigateCancelled(t *testing.T) {
 	defer s.Close()
 	defer cancel() // if we call s.Close first, the ctx.Done above hangs
 
-	// Navigate to a page that will navigate, but never finish loading. Once
-	// it has the HTML and starts loading an image, cancel the Run context.
-	// This should result in us seeing a context error.
-	action := ActionFunc(func(ctx context.Context) error {
-		_, _, _, _, err := page.Navigate(s.URL).Do(ctx)
+	// Navigate to a page that navigates, but never finishes loading. When the
+	// page has the HTML and starts to load an image, cancel the Run context.
+	// This must result in a context error.
+	action := Func(func(ctx context.Context, t *Target) error {
+		_, err := cdp.Call(ctx, t, page.Navigate, page.NavigateParams{URL: s.URL})
 		loadStarted <- struct{}{}
 		return err
 	})

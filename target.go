@@ -4,16 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 
 	"github.com/chromedp/cdproto"
 	"github.com/chromedp/cdproto/cdp"
+	jsonv2 "github.com/chromedp/cdproto/cdp/jsonv2"
 	"github.com/chromedp/cdproto/dom"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/cdproto/target"
-	jsonv2 "github.com/go-json-experiment/json"
 )
 
 // Target manages a Chrome DevTools Protocol target.
@@ -27,22 +28,46 @@ type Target struct {
 
 	messageQueue chan *cdproto.Message
 
-	// frameMu protects frames, execContexts, and cur.
+	// detached closes after the target has handled every message that the
+	// browser routed to it before the detach.
+	detached chan struct{}
+
+	// events holds the subscriptions made with Subscribe.
+	events subscribers
+
+	// exposedMu protects exposed, the names of the funcs that ExposeFunc made
+	// available to the page, and exposedSeq, the number of the last binding.
+	exposedMu  sync.Mutex
+	exposed    map[string]struct{}
+	exposedSeq int
+
+	// frameMu protects frames, execContexts, cur and worldGen.
 	frameMu sync.RWMutex
 	// frames is the set of encountered frames.
-	frames       map[cdp.FrameID]*cdp.Frame
+	frames       map[cdp.FrameID]*Frame
 	execContexts map[cdp.FrameID]runtime.ExecutionContextID
+	// execUniqueIDs holds the unique id of each execution context in
+	// execContexts, because the destroyed event names a context by it.
+	execUniqueIDs map[cdp.FrameID]string
 	// cur is the current top level frame.
 	cur cdp.FrameID
+	// worldGen counts the calls of dropWorlds, so that execContext does not
+	// keep a world that it created for an old document.
+	worldGen uint64
+
+	// noRuntime is true when the target did not get Runtime.enable. Then
+	// execContexts holds the isolated worlds that execContext creates.
+	// attachTarget sets it before run starts. See WithRuntimeDisabled.
+	noRuntime bool
 
 	// logging funcs
 	logf, errf func(string, ...any)
 
-	// Indicates if the target is a worker target.
+	// isWorker is true when the target is a worker target.
 	isWorker bool
 }
 
-func (t *Target) enclosingFrame(node *cdp.Node) cdp.FrameID {
+func (t *Target) enclosingFrame(node *Node) cdp.FrameID {
 	t.frameMu.RLock()
 	top := t.frames[t.cur]
 	t.frameMu.RUnlock()
@@ -50,8 +75,8 @@ func (t *Target) enclosingFrame(node *cdp.Node) cdp.FrameID {
 	defer top.RUnlock()
 	for {
 		if node == nil {
-			// Avoid crashing. This can happen if we're using an old
-			// node that has been replaced, for example.
+			// Avoid crashing. This can happen if we are using an old
+			// node that the browser replaced, for example.
 			return ""
 		}
 		if node.FrameID != "" {
@@ -62,17 +87,20 @@ func (t *Target) enclosingFrame(node *cdp.Node) cdp.FrameID {
 	return node.FrameID
 }
 
-// ensureFrame ensures the top frame of this target is loaded and returns the top frame,
-// the root node and the ExecutionContextID of this top frame; otherwise, it will return
-// false as its last return value.
-func (t *Target) ensureFrame() (*cdp.Frame, *cdp.Node, runtime.ExecutionContextID, bool) {
+// ensureFrame makes sure that the top frame of this target is loaded. It
+// returns the top frame, the root node, and the ExecutionContextID of the top
+// frame. Otherwise it returns false as its last return value.
+//
+// Without the Runtime domain, it can send a command. So it must not run on the
+// goroutines of Target.run.
+func (t *Target) ensureFrame(ctx context.Context) (*Frame, *Node, runtime.ExecutionContextID, bool) {
 	t.frameMu.RLock()
-	frame := t.frames[t.cur]
-	execCtx := t.execContexts[t.cur]
+	cur := t.cur
+	frame := t.frames[cur]
 	t.frameMu.RUnlock()
 
-	// the frame hasn't loaded yet.
-	if frame == nil || execCtx == 0 {
+	// the frame has not loaded yet.
+	if frame == nil {
 		return nil, nil, 0, false
 	}
 
@@ -84,7 +112,69 @@ func (t *Target) ensureFrame() (*cdp.Frame, *cdp.Node, runtime.ExecutionContextI
 		// not root node yet?
 		return nil, nil, 0, false
 	}
+
+	execCtx, err := t.execContext(ctx, cur)
+	if err != nil || execCtx == 0 {
+		return nil, nil, 0, false
+	}
 	return frame, root, execCtx, true
+}
+
+// worldName is the name of the isolated world that a target without the
+// Runtime domain creates in a frame. The page cannot see an isolated world.
+const worldName = "chromedp"
+
+// execContext returns the execution context of the frame with the id, where
+// the queries and Poll run their scripts.
+//
+// With the Runtime domain, it is the main world of the frame, as the Runtime
+// events reported it, or 0 when there is none yet. Without the Runtime domain,
+// it is an isolated world. execContext creates it with Page.createIsolatedWorld
+// on the first call for the document of the frame. dropWorlds forgets it when
+// the frame navigates or detaches, or when the document is updated.
+//
+// Without the Runtime domain, it sends a command. So it must not run on the
+// goroutines of Target.run.
+func (t *Target) execContext(ctx context.Context, id cdp.FrameID) (runtime.ExecutionContextID, error) {
+	t.frameMu.RLock()
+	execCtx, gen := t.execContexts[id], t.worldGen
+	t.frameMu.RUnlock()
+	if execCtx != 0 || !t.noRuntime || id == "" {
+		return execCtx, nil
+	}
+	res, err := cdp.Call(ctx, t, page.CreateIsolatedWorld, page.CreateIsolatedWorldParams{
+		FrameID:   id,
+		WorldName: worldName,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("creating an isolated world in frame %s: %w", id, err)
+	}
+	// When the frame navigated between the command and the reply, the world
+	// can belong to the old document. Use it for this call, and do not keep it.
+	t.frameMu.Lock()
+	if t.worldGen == gen {
+		t.execContexts[id] = res.ExecutionContextID
+	}
+	t.frameMu.Unlock()
+	return res.ExecutionContextID, nil
+}
+
+// dropWorlds forgets the isolated world of the frame with the id, or of every
+// frame when the id is empty, because a new document has none of the old
+// worlds. With the Runtime domain, it does nothing, because the Runtime events
+// keep execContexts.
+func (t *Target) dropWorlds(id cdp.FrameID) {
+	if !t.noRuntime {
+		return
+	}
+	t.frameMu.Lock()
+	defer t.frameMu.Unlock()
+	if id == "" {
+		clear(t.execContexts)
+	} else {
+		delete(t.execContexts, id)
+	}
+	t.worldGen++
 }
 
 func (t *Target) run(ctx context.Context) {
@@ -93,32 +183,38 @@ func (t *Target) run(ctx context.Context) {
 		value  any
 	}
 	// syncEventQueue is used to handle events synchronously within Target.
-	// TODO: If this queue gets full, the goroutine below could get stuck on
-	// a send, and response callbacks would never run, resulting in a
-	// deadlock. Can we fix this without potentially using lots of memory?
+	// TODO: If this queue gets full, the goroutine below can get stuck on a
+	// send. Then the response callbacks never run, and this causes a deadlock.
+	// Can we fix this without potentially using lots of memory?
 	syncEventQueue := make(chan eventValue, 4096)
 
 	// This goroutine receives events from the browser, calls listeners, and
 	// then passes the events onto the main goroutine for the target handler
 	// to update itself.
 	go func() {
+		defer t.events.close()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 
 			case msg := <-t.messageQueue:
+				if msg == detachedMessage {
+					close(t.detached)
+					continue
+				}
 				if msg.ID != 0 {
 					t.listenersMu.Lock()
 					t.listeners = runListeners(t.listeners, msg)
 					t.listenersMu.Unlock()
 					continue
 				}
+				t.events.publish(string(msg.Method), msg.Params)
 				ev, err := cdproto.UnmarshalMessage(msg, DefaultUnmarshalOptions)
 				if err != nil {
 					if _, ok := err.(cdp.ErrUnknownCommandOrEvent); ok {
-						// This is most likely an event received from an older
-						// Chrome which a newer cdproto doesn't have, as it is
+						// This is most likely an event from an older Chrome
+						// that a newer cdproto does not have, because it is
 						// deprecated. Ignore that error.
 						continue
 					}
@@ -158,7 +254,19 @@ func (t *Target) run(ctx context.Context) {
 	}
 }
 
-func (t *Target) Execute(ctx context.Context, method string, params, res any) error {
+// detachedMessage is the message that the browser puts in the queue of a target
+// after the last message that it routes to the target.
+var detachedMessage = new(cdproto.Message)
+
+// Call sends the command to the target, waits for the response, and decodes
+// the result into res. It satisfies [cdp.Session].
+//
+// Call returns a browser error as a [*cdproto.Error]. It returns an error that
+// wraps [ErrTargetDetached] when the browser detaches the target before it
+// replies, for example when the page closes. It returns an error when
+// the connection to the browser is lost, also when ctx never ends. The error
+// wraps the reason of the loss and [context.Canceled].
+func (t *Target) Call(ctx context.Context, method string, params, res any) error {
 	if method == target.CommandCloseTarget {
 		return errors.New("to close the target, cancel its context or use chromedp.Cancel")
 	}
@@ -196,6 +304,10 @@ func (t *Target) Execute(ctx context.Context, method string, params, res any) er
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-t.browser.LostConnection:
+		return t.browser.lostError(ctx)
+	case <-t.detached:
+		return t.detachedError()
 	case t.browser.cmdQueue <- cmd:
 	}
 
@@ -203,17 +315,40 @@ func (t *Target) Execute(ctx context.Context, method string, params, res any) er
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case msg := <-ch:
-		switch {
-		case msg == nil:
-			return ErrChannelClosed
-		case msg.Error != nil:
-			return msg.Error
-		case res != nil:
-			return jsonv2.Unmarshal(msg.Result, res, DefaultUnmarshalOptions)
+	case <-t.browser.LostConnection:
+		// The reply can arrive just before the loss is known.
+		select {
+		case msg := <-ch:
+			if msg != nil {
+				return decodeReply(msg, res)
+			}
+		default:
 		}
+		return t.browser.lostError(ctx)
+	case msg := <-ch:
+		return decodeReply(msg, res)
+	case <-t.detached:
+		// The target handled every earlier message before it closed detached,
+		// so a reply that exists is in the channel by now.
+		select {
+		case msg := <-ch:
+			return decodeReply(msg, res)
+		default:
+		}
+		return t.detachedError()
 	}
-	return nil
+}
+
+// detachedError returns the error of a command on a detached target.
+func (t *Target) detachedError() error {
+	return fmt.Errorf("target %s: %w: inspected target navigated or closed", t.TargetID, ErrTargetDetached)
+}
+
+// Subscribe starts to buffer the target events with the method, and returns
+// the channel that the raw event parameters arrive on. It satisfies
+// [cdp.Session].
+func (t *Target) Subscribe(method string) (<-chan jsonv2.Value, func()) {
+	return t.events.subscribe(method)
 }
 
 // runtimeEvent handles incoming runtime events.
@@ -233,27 +368,28 @@ func (t *Target) runtimeEvent(ev any) {
 		if aux.FrameID != "" {
 			t.frameMu.Lock()
 			t.execContexts[aux.FrameID] = ev.Context.ID
+			t.execUniqueIDs[aux.FrameID] = ev.Context.UniqueID
 			t.frameMu.Unlock()
 		}
 	case *runtime.EventExecutionContextDestroyed:
 		t.frameMu.Lock()
-		for frameID, ctxID := range t.execContexts {
-			if ctxID == ev.ExecutionContextID {
+		for frameID, uniqueID := range t.execUniqueIDs {
+			if uniqueID == ev.ExecutionContextUniqueID {
 				delete(t.execContexts, frameID)
+				delete(t.execUniqueIDs, frameID)
 			}
 		}
 		t.frameMu.Unlock()
 	case *runtime.EventExecutionContextsCleared:
 		t.frameMu.Lock()
-		for frameID := range t.execContexts {
-			delete(t.execContexts, frameID)
-		}
+		clear(t.execContexts)
+		clear(t.execUniqueIDs)
 		t.frameMu.Unlock()
 	}
 }
 
-// documentUpdated handles the document updated event, retrieving the document
-// root for the root frame.
+// documentUpdated handles the document updated event. It retrieves the
+// document root for the root frame.
 func (t *Target) documentUpdated(ctx context.Context) {
 	t.frameMu.RLock()
 	f := t.frames[t.cur]
@@ -270,18 +406,19 @@ func (t *Target) documentUpdated(ctx context.Context) {
 	// invalidate nodes
 	if f.Root != nil {
 		close(f.Root.Invalidated)
+		f.Root = nil
 	}
 
-	f.Nodes = make(map[cdp.NodeID]*cdp.Node)
-	var err error
-	f.Root, err = dom.GetDocument().Do(cdp.WithExecutor(ctx, t))
-	if err == context.Canceled {
+	f.Nodes = make(map[cdp.NodeID]*Node)
+	res, err := cdp.Call(ctx, t, dom.GetDocument, dom.GetDocumentParams{})
+	if errors.Is(err, context.Canceled) || errors.Is(err, ErrTargetDetached) {
 		return // TODO: perhaps not necessary, but useful to keep the tests less noisy
 	}
 	if err != nil {
 		t.errf("could not retrieve document root for %s: %v", f.ID, err)
 		return
 	}
+	f.Root = newNode(res.Root)
 	f.Root.Invalidated = make(chan struct{})
 	walk(f.Nodes, f.Root)
 }
@@ -293,8 +430,9 @@ func (t *Target) pageEvent(ev any) {
 
 	switch e := ev.(type) {
 	case *page.EventFrameNavigated:
+		t.dropWorlds(e.Frame.ID)
 		t.frameMu.Lock()
-		t.frames[e.Frame.ID] = e.Frame
+		t.frames[e.Frame.ID] = &Frame{Frame: e.Frame}
 		if e.Frame.ParentID == "" {
 			// This frame is only the new top-level frame if it has
 			// no parent.
@@ -307,6 +445,7 @@ func (t *Target) pageEvent(ev any) {
 		id, op = e.FrameID, frameAttached(e.ParentFrameID)
 
 	case *page.EventFrameDetached:
+		t.dropWorlds(e.FrameID)
 		id, op = e.FrameID, frameDetached
 
 	case *page.EventFrameStartedLoading:
@@ -346,9 +485,9 @@ func (t *Target) pageEvent(ev any) {
 	f := t.frames[id]
 	if f == nil {
 		// This can happen if a frame is attached or starts loading
-		// before it's ever navigated to. We won't have all the frame
-		// details just yet, but that's okay.
-		f = &cdp.Frame{ID: id}
+		// before it is ever navigated to. We do not have all the frame
+		// details yet, but that is fine.
+		f = &Frame{Frame: &cdp.Frame{ID: id}}
 		t.frames[id] = f
 	}
 	t.frameMu.Unlock()
@@ -360,20 +499,34 @@ func (t *Target) pageEvent(ev any) {
 
 // domEvent handles incoming DOM events.
 func (t *Target) domEvent(ctx context.Context, ev any) {
+	// documentUpdated takes the lock of the frame itself.
+	if _, ok := ev.(*dom.EventDocumentUpdated); ok {
+		t.dropWorlds("")
+		t.documentUpdated(ctx)
+		return
+	}
+
 	t.frameMu.RLock()
 	f := t.frames[t.cur]
 	t.frameMu.RUnlock()
+	if f == nil {
+		// No document is loaded yet, so the event names no node that the
+		// target knows.
+		return
+	}
+
+	// Read f.Nodes only under the lock of the frame. An attach to a target
+	// that exists runs documentUpdated on the goroutine of the caller, which
+	// replaces and fills f.Nodes while this goroutine handles the events.
+	f.Lock()
+	defer f.Unlock()
 
 	var id cdp.NodeID
 	var op nodeOp
 
 	switch e := ev.(type) {
-	case *dom.EventDocumentUpdated:
-		t.documentUpdated(ctx)
-		return
-
 	case *dom.EventSetChildNodes:
-		id, op = e.ParentID, setChildNodes(f.Nodes, e.Nodes)
+		id, op = e.ParentID, setChildNodes(f.Nodes, newNodes(e.Nodes))
 
 	case *dom.EventAttributeModified:
 		id, op = e.NodeID, attributeModified(e.Name, e.Value)
@@ -395,19 +548,19 @@ func (t *Target) domEvent(ctx context.Context, ev any) {
 		id, op = e.NodeID, childNodeCountUpdated(e.ChildNodeCount)
 
 	case *dom.EventChildNodeInserted:
-		id, op = e.ParentNodeID, childNodeInserted(f.Nodes, e.PreviousNodeID, e.Node)
+		id, op = e.ParentNodeID, childNodeInserted(f.Nodes, e.PreviousNodeID, newNode(e.Node))
 
 	case *dom.EventChildNodeRemoved:
 		id, op = e.ParentNodeID, childNodeRemoved(f.Nodes, e.NodeID)
 
 	case *dom.EventShadowRootPushed:
-		id, op = e.HostID, shadowRootPushed(f.Nodes, e.Root)
+		id, op = e.HostID, shadowRootPushed(f.Nodes, newNode(e.Root))
 
 	case *dom.EventShadowRootPopped:
 		id, op = e.HostID, shadowRootPopped(f.Nodes, e.RootID)
 
 	case *dom.EventPseudoElementAdded:
-		id, op = e.ParentID, pseudoElementAdded(f.Nodes, e.PseudoElement)
+		id, op = e.ParentID, pseudoElementAdded(f.Nodes, newNode(e.PseudoElement))
 
 	case *dom.EventPseudoElementRemoved:
 		id, op = e.ParentID, pseudoElementRemoved(f.Nodes, e.PseudoElementID)
@@ -416,7 +569,23 @@ func (t *Target) domEvent(ctx context.Context, ev any) {
 		id, op = e.InsertionPointID, distributedNodesUpdated(e.DistributedNodes)
 
 	case *dom.EventScrollableFlagUpdated:
-		id, op = e.NodeID, scrollableFlagUpdated(f.Nodes, e.NodeID)
+		id, op = e.NodeID, scrollableFlagUpdated(e.IsScrollable)
+
+	case *dom.EventAdRelatedStateUpdated:
+		id, op = e.NodeID, adRelatedStateUpdated(e.AdProvenance)
+
+	case *dom.EventAdoptedStyleSheetsModified:
+		id, op = e.NodeID, adoptedStyleSheetsModified(e.AdoptedStyleSheets)
+
+	case *dom.EventAffectedByStartingStylesFlagUpdated:
+		id, op = e.NodeID, affectedByStartingStylesFlagUpdated(e.AffectedByStartingStyles)
+
+		// ignored events
+	case *dom.EventTopLayerElementsUpdated:
+		// The event has no parameters and names no node. The top layer
+		// holds the elements that a page shows above all others, and
+		// chromedp does not keep it.
+		return
 
 	default:
 		t.errf("unhandled node event %T", ev)
@@ -425,11 +594,8 @@ func (t *Target) domEvent(ctx context.Context, ev any) {
 
 	n, ok := f.Nodes[id]
 	if !ok {
-		// Node ID has been invalidated. Nothing to do.
+		// The node ID is no longer valid. Nothing to do.
 		return
 	}
-
-	f.Lock()
 	op(n)
-	f.Unlock()
 }

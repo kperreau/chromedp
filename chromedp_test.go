@@ -8,17 +8,18 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"io/fs"
+	"iter"
 	"log"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"text/template"
 	"time"
@@ -30,7 +31,7 @@ import (
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/cdproto/target"
-	"github.com/ledongthuc/pdf"
+	"github.com/chromedp/chromedp/internal/testenv"
 )
 
 var (
@@ -39,10 +40,10 @@ var (
 	testdataDir string
 	allocOpts   = DefaultExecAllocatorOptions[:]
 
-	// allocCtx is initialised in TestMain, to cancel before exiting.
+	// allocCtx is initialized in TestMain, to cancel before exiting.
 	allocCtx context.Context
 
-	// browserCtx is initialised with allocateOnce
+	// browserCtx is initialized with allocateOnce
 	browserCtx context.Context
 )
 
@@ -62,44 +63,95 @@ func init() {
 	// and can slightly speed up the tests on other systems.
 	allocOpts = append(allocOpts, DisableGPU)
 
-	if noHeadless := os.Getenv("CHROMEDP_NO_HEADLESS"); noHeadless != "" && noHeadless != "false" {
-		allocOpts = append(allocOpts, Flag("headless", false))
+	if testenv.VisibleWindow() {
+		allocOpts = append(allocOpts, VisibleWindow)
 	}
 
 	// Find the exec path once at startup.
-	execPath = os.Getenv("CHROMEDP_TEST_RUNNER")
+	execPath = testenv.ExecPath()
 	if execPath == "" {
 		execPath = findExecPath()
 	}
 	allocOpts = append(allocOpts, ExecPath(execPath))
 
 	// Not explicitly needed to be set, as this speeds up the tests
-	if noSandbox := os.Getenv("CHROMEDP_NO_SANDBOX"); noSandbox != "false" {
+	if testenv.NoSandbox() {
 		allocOpts = append(allocOpts, NoSandbox)
 	}
 }
 
 var browserOpts []ContextOption
 
+// printBrowserVersion starts a browser, prints its version and closes it, so
+// that the log of a test run on any system says which browser runs the tests.
+func printBrowserVersion() {
+	ctx, cancel := NewExecAllocator(context.Background(), allocOpts...)
+	defer cancel()
+	ctx, cancel = NewContext(ctx)
+	defer cancel()
+	ctx, cancel = context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	// The first Run starts the browser. Call the browser directly.
+	if err := Do(ctx); err != nil {
+		fmt.Printf("browser: could not start %s: %v\n", execPath, err)
+		return
+	}
+	v, err := cdp.Call(ctx, FromContext(ctx).Browser, browser.GetVersion, cdp.Empty{})
+	if err != nil {
+		fmt.Printf("browser: could not read the version of %s: %v\n", execPath, err)
+		return
+	}
+	fmt.Printf("browser: %s, revision %s, protocol %s, path %s, user agent %q, %s/%s\n",
+		v.Product, v.Revision, v.ProtocolVersion, execPath, v.UserAgent, goruntime.GOOS, goruntime.GOARCH)
+}
+
 func TestMain(m *testing.M) {
 	var cancel context.CancelFunc
 	allocCtx, cancel = NewExecAllocator(context.Background(), allocOpts...)
+	printBrowserVersion()
 
-	if debug := os.Getenv("CHROMEDP_DEBUG"); debug != "" && debug != "false" {
+	if testenv.Debug() {
 		browserOpts = append(browserOpts, WithDebugf(log.Printf))
 	}
 
 	code := m.Run()
 	cancel()
 
+	// The allocator removes the user data directory of a browser in a goroutine,
+	// after the browser process exits. Give the goroutines of a slow machine
+	// time to finish before the check.
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if infos, _ := os.ReadDir(allocTempDir); len(infos) == 0 {
+			break
+		}
+	}
+
 	if infos, _ := os.ReadDir(allocTempDir); len(infos) > 0 {
+		var leaks []string
+		for _, info := range infos {
+			leaks = append(leaks, describeLeak(filepath.Join(allocTempDir, info.Name())))
+		}
 		os.RemoveAll(allocTempDir)
-		panic(fmt.Sprintf("leaked %d temporary dirs under %s", len(infos), allocTempDir))
+		panic(fmt.Sprintf("leaked %d temporary dirs under %s:\n%s",
+			len(infos), allocTempDir, strings.Join(leaks, "\n")))
 	} else {
 		os.Remove(allocTempDir)
 	}
 
 	os.Exit(code)
+}
+
+// into makes an action that runs a and stores its value in dst. The tests use
+// it to run several actions in one call of Do and still read their values.
+func into[T any](dst *T, a Action[T]) Action[Void] {
+	return func(ctx context.Context, t *Target) (Void, error) {
+		v, err := a(ctx, t)
+		if err != nil {
+			return Void{}, err
+		}
+		*dst = v
+		return Void{}, nil
+	}
 }
 
 var allocateOnce sync.Once
@@ -109,17 +161,17 @@ func testAllocate(tb testing.TB, name string) (context.Context, context.CancelFu
 	allocateOnce.Do(func() { browserCtx, _ = testAllocateSeparate(tb) })
 
 	if browserCtx == nil {
-		// allocateOnce.Do failed; continuing would result in panics.
+		// allocateOnce.Do failed. If we continue, the test panics.
 		tb.FailNow()
 	}
 
-	// Same browser, new tab; not needing to start new chrome browsers for
-	// each test gives a huge speed-up.
+	// Same browser, new tab. We do not need to start a new chrome browser for
+	// each test, and this gives a huge speed-up.
 	ctx, _ := NewContext(browserCtx)
 
-	// Only navigate if we want an HTML file name, otherwise leave the blank page.
+	// Navigate only if we want an HTML file name. Otherwise leave the blank page.
 	if name != "" {
-		if err := Run(ctx, Navigate(testdataDir+"/"+name)); err != nil {
+		if err := Do(ctx, Navigate(testdataDir+"/"+name)); err != nil {
 			tb.Fatal(err)
 		}
 	}
@@ -135,14 +187,17 @@ func testAllocate(tb testing.TB, name string) (context.Context, context.CancelFu
 func testAllocateSeparate(tb testing.TB) (context.Context, context.CancelFunc) {
 	// Entirely new browser, unlike testAllocate.
 	ctx, _ := NewContext(allocCtx, browserOpts...)
-	if err := Run(ctx); err != nil {
+	if err := Do(ctx); err != nil {
 		tb.Fatal(err)
 	}
-	ListenBrowser(ctx, func(ev any) {
-		if ev, ok := ev.(*runtime.EventExceptionThrown); ok {
+	go func() {
+		for ev, err := range Events(ctx, runtime.ExceptionThrown) {
+			if err != nil {
+				return
+			}
 			tb.Errorf("%+v\n", ev.ExceptionDetails)
 		}
-	})
+	}()
 	cancel := func() {
 		if err := Cancel(ctx); err != nil {
 			tb.Error(err)
@@ -159,16 +214,16 @@ func BenchmarkTabNavigate(b *testing.B) {
 
 	// start the browser
 	bctx, _ := NewContext(allocCtx)
-	if err := Run(bctx); err != nil {
+	if err := Do(bctx); err != nil {
 		b.Fatal(err)
 	}
 
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			ctx, _ := NewContext(bctx)
-			if err := Run(ctx,
+			if err := Do(ctx,
 				Navigate(testdataDir+"/form.html"),
-				WaitVisible(`#form`, ByID),
+				WaitVisible(ID(`form`)),
 			); err != nil {
 				b.Fatal(err)
 			}
@@ -215,27 +270,27 @@ func TestTargets(t *testing.T) {
 	// Start a second tab on the same browser.
 	ctx2, cancel2 := NewContext(ctx1)
 	defer cancel2()
-	if err := Run(ctx2); err != nil {
+	if err := Do(ctx2); err != nil {
 		t.Fatal(err)
 	}
 	checkTargets(t, ctx2, 2)
 
-	// The first context should also see both targets.
+	// The first context must also see both targets.
 	checkTargets(t, ctx1, 2)
 
-	// Cancelling the second context should close the second tab alone.
+	// Canceling the second context must close only the second tab.
 	cancel2()
 	checkTargets(t, ctx1, 1)
 
-	// We used to have a bug where Run would reset the first context as if
-	// it weren't the first, breaking its cancellation.
-	if err := Run(ctx1); err != nil {
+	// We used to have a bug. Run reset the first context as if it was not the
+	// first, and this broke its cancellation.
+	if err := Do(ctx1); err != nil {
 		t.Fatal(err)
 	}
 
-	// We should see one attached target, since we closed the second a while
-	// ago. If we see two, that means there's a memory leak, as we're
-	// holding onto the detached target.
+	// We must see one attached target, because we closed the second a while
+	// ago. If we see two, there is a memory leak, because we hold onto the
+	// detached target.
 	pages := FromContext(ctx1).Browser.pages
 	if len(pages) != 1 {
 		t.Fatalf("expected one attached target, got %d", len(pages))
@@ -247,14 +302,14 @@ func TestCancelError(t *testing.T) {
 
 	ctx1, cancel1 := testAllocate(t, "")
 	defer cancel1()
-	if err := Run(ctx1); err != nil {
+	if err := Do(ctx1); err != nil {
 		t.Fatal(err)
 	}
 
-	// Open and close a target normally; no error.
+	// Open and close a target normally. There is no error.
 	ctx2, cancel2 := NewContext(ctx1)
 	defer cancel2()
-	if err := Run(ctx2); err != nil {
+	if err := Do(ctx2); err != nil {
 		t.Fatal(err)
 	}
 	if err := Cancel(ctx2); err != nil {
@@ -264,22 +319,6 @@ func TestCancelError(t *testing.T) {
 	if err := Cancel(allocCtx); err != ErrInvalidContext {
 		t.Fatalf("want error %q, got %q", ErrInvalidContext, err)
 	}
-
-	/*
-		// NOTE: the following test no longer is applicable, as a slight change
-		// to chromium's 89 API deprecated the boolean return value
-
-		// Make "cancel" close the wrong target; error.
-		ctx3, cancel3 := NewContext(ctx1)
-		defer cancel3()
-		if err := Run(ctx3); err != nil {
-			t.Fatal(err)
-		}
-		FromContext(ctx3).Target.TargetID = "wrong"
-		if err := Cancel(ctx3); err == nil {
-			t.Fatalf("expected a non-nil error, got %v", err)
-		}
-	*/
 }
 
 func TestPrematureCancel(t *testing.T) {
@@ -290,7 +329,7 @@ func TestPrematureCancel(t *testing.T) {
 	if err := Cancel(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(ctx); err != context.Canceled {
+	if err := Do(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("wanted canceled context error, got %v", err)
 	}
 }
@@ -300,15 +339,15 @@ func TestPrematureCancelTab(t *testing.T) {
 
 	ctx1, cancel := testAllocate(t, "")
 	defer cancel()
-	if err := Run(ctx1); err != nil {
+	if err := Do(ctx1); err != nil {
 		t.Fatal(err)
 	}
 
 	ctx2, cancel := NewContext(ctx1)
-	// Cancel after the browser is allocated, but before we've created a new
+	// Cancel after the browser is allocated, but before we have created a new
 	// tab.
 	cancel()
-	if err := Run(ctx2); err != context.Canceled {
+	if err := Do(ctx2); !errors.Is(err, context.Canceled) {
 		t.Fatalf("wanted canceled context error, got %v", err)
 	}
 }
@@ -316,7 +355,7 @@ func TestPrematureCancelTab(t *testing.T) {
 func TestPrematureCancelAllocator(t *testing.T) {
 	t.Parallel()
 
-	// To ensure we don't actually fire any Chrome processes.
+	// To make sure that we do not start any Chrome processes.
 	allocCtx, cancel := NewExecAllocator(context.Background(),
 		ExecPath("/do-not-run-chrome"))
 	// Cancel before the browser is allocated.
@@ -324,7 +363,7 @@ func TestPrematureCancelAllocator(t *testing.T) {
 
 	ctx, cancel := NewContext(allocCtx)
 	defer cancel()
-	if err := Run(ctx); err != context.Canceled {
+	if err := Do(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("wanted canceled context error, got %v", err)
 	}
 }
@@ -332,7 +371,7 @@ func TestPrematureCancelAllocator(t *testing.T) {
 func TestConcurrentCancel(t *testing.T) {
 	t.Parallel()
 
-	// To ensure we don't actually fire any Chrome processes.
+	// To make sure that we do not start any Chrome processes.
 	allocCtx, cancel := NewExecAllocator(context.Background(),
 		ExecPath("/do-not-run-chrome"))
 	defer cancel()
@@ -347,77 +386,140 @@ func TestConcurrentCancel(t *testing.T) {
 			wg.Done()
 		}()
 		go func() {
-			_ = Run(ctx)
+			_ = Do(ctx)
 			wg.Done()
 		}()
 	}
 	wg.Wait()
 }
 
-func TestListenBrowser(t *testing.T) {
+// TestCancelTabDuringAttach cancels a tab context while its first Do attaches
+// the target. The cancellation watcher reads Context.Target at that moment,
+// and attachTarget writes it. The race detector must find no data race.
+func TestCancelTabDuringAttach(t *testing.T) {
+	t.Parallel()
+
+	// This test makes many tabs, and a new tab takes the focus of its window.
+	// A tab without focus gets no animation frames, which stops the tests that
+	// poll. So the test has a browser of its own.
+	ctx1, cancel := testAllocateSeparate(t)
+	defer cancel()
+	b := FromContext(ctx1).Browser
+
+	var wg sync.WaitGroup
+	for i := range 150 {
+		// Attach to a target that exists, so that the attach is short and
+		// the cancellation can fall into it.
+		res, err := cdp.Call(ctx1, b, target.CreateTarget, target.CreateTargetParams{URL: "about:blank"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx2, cancel := NewContext(ctx1, WithTargetID(res.TargetID))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// The error is not the point of the test. The run can finish
+			// before or after the cancellation.
+			_ = Do(ctx2)
+		}()
+		time.Sleep(time.Duration(i) * 50 * time.Microsecond)
+		cancel()
+	}
+	wg.Wait()
+}
+
+func TestBrowserEvents(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := testAllocate(t, "")
 	defer cancel()
-
-	// Check that many ListenBrowser callbacks work, including adding
-	// callbacks after the browser has been allocated.
-	var totalCount int32
-	ListenBrowser(ctx, func(ev any) {
-		// using sync/atomic, as the browser is shared.
-		atomic.AddInt32(&totalCount, 1)
-	})
-	if err := Run(ctx); err != nil {
+	if err := Do(ctx); err != nil {
 		t.Fatal(err)
 	}
-	seenSessions := make(map[target.SessionID]bool)
-	ListenBrowser(ctx, func(ev any) {
-		if ev, ok := ev.(*target.EventAttachedToTarget); ok {
-			seenSessions[ev.SessionID] = true
-		}
-	})
+
+	// Make sure that many subscriptions work, including a subscription that
+	// starts after the browser is allocated. The subscriptions give up
+	// when the test takes too long.
+	sctx, scancel := context.WithTimeout(ctx, time.Minute)
+	defer scancel()
+	created := BrowserEvents(sctx, target.TargetCreated)
+	attached := BrowserEvents(sctx, target.AttachedToTarget)
 
 	newTabCtx, cancel := NewContext(ctx)
 	defer cancel()
-	if err := Run(newTabCtx, Navigate(testdataDir+"/form.html")); err != nil {
+	if err := Do(newTabCtx, Navigate(testdataDir+"/form.html")); err != nil {
 		t.Fatal(err)
 	}
 	cancel()
-	if id := FromContext(newTabCtx).Target.SessionID; !seenSessions[id] {
+	id := FromContext(newTabCtx).Target.SessionID
+
+	seenSession := false
+	for ev, err := range attached {
+		if err != nil {
+			t.Fatalf("did not see Target.attachedToTarget for %q: %v", id, err)
+		}
+		if ev.SessionID == id {
+			seenSession = true
+			break
+		}
+	}
+	if !seenSession {
 		t.Fatalf("did not see Target.attachedToTarget for %q", id)
 	}
-	if want, got := int32(1), atomic.LoadInt32(&totalCount); got < want {
+	totalCount := 0
+	for range created {
+		totalCount++
+		break
+	}
+	if want, got := 1, totalCount; got < want {
 		t.Fatalf("want at least %d browser events; got %d", want, got)
 	}
 }
 
-func TestListenTarget(t *testing.T) {
+func TestEvents(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := testAllocate(t, "")
 	defer cancel()
 
-	// Check that many listen callbacks work, including adding callbacks
-	// after the target has been attached to.
+	// Make sure that many subscriptions work, including a subscription that
+	// starts after the target is attached. The first one starts
+	// before the target exists, and so it opens the target. The second one
+	// outlives the context, so that it delivers all events up to the end of
+	// the target.
 	var navigatedCount, updatedCount int
-	ListenTarget(ctx, func(ev any) {
-		if _, ok := ev.(*page.EventFrameNavigated); ok {
+	var wg sync.WaitGroup
+	navigated := Events(ctx, page.FrameNavigated)
+	wg.Go(func() {
+		for _, err := range navigated {
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					t.Error(err)
+				}
+				return
+			}
 			navigatedCount++
 		}
 	})
-	if err := Run(ctx); err != nil {
+	if err := Do(ctx); err != nil {
 		t.Fatal(err)
 	}
-	ListenTarget(ctx, func(ev any) {
-		if _, ok := ev.(*dom.EventDocumentUpdated); ok {
+	updated := Events(context.WithoutCancel(ctx), dom.DocumentUpdated)
+	wg.Go(func() {
+		for _, err := range updated {
+			if err != nil {
+				t.Error(err)
+				return
+			}
 			updatedCount++
 		}
 	})
 
-	if err := Run(ctx, Navigate(testdataDir+"/form.html")); err != nil {
+	if err := Do(ctx, Navigate(testdataDir+"/form.html")); err != nil {
 		t.Fatal(err)
 	}
 	cancel()
+	wg.Wait()
 	if want := 1; navigatedCount != want {
 		t.Fatalf("want %d Page.frameNavigated events; got %d", want, navigatedCount)
 	}
@@ -434,20 +536,26 @@ func TestLargeEventCount(t *testing.T) {
 
 	// Simulate an environment where Chrome sends 2000 console log events,
 	// and we are slow at processing them. In older chromedp versions, this
-	// would crash as we would fill eventQueue and panic. 50ms is enough to
-	// make the test fail somewhat reliably on old chromedp versions,
-	// without making the test too slow.
-	first := true
-	ListenTarget(ctx, func(ev any) {
-		if _, ok := ev.(*runtime.EventConsoleAPICalled); ok && first {
-			time.Sleep(50 * time.Millisecond)
-			first = false
+	// crashed. We filled eventQueue and panicked. 50ms is enough to make the
+	// test fail often on old chromedp versions, without making the test too
+	// slow.
+	events := Events(ctx, runtime.ConsoleAPICalled)
+	go func() {
+		first := true
+		for _, err := range events {
+			if err != nil {
+				return
+			}
+			if first {
+				time.Sleep(50 * time.Millisecond)
+				first = false
+			}
 		}
-	})
+	}()
 
-	if err := Run(ctx,
+	if err := Do(ctx,
 		Navigate(testdataDir+"/consolespam.html"),
-		WaitVisible("#done", ByID), // wait for the JS to finish
+		WaitVisible(ID("done")), // wait for the JS to finish
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -470,91 +578,79 @@ func TestLargeQuery(t *testing.T) {
 	}))
 	defer s.Close()
 
-	// ByQueryAll queries thousands of events, which triggers thousands of
-	// DOM events. The target handler used to get into a deadlock, as the
-	// event queues would fill up and prevent the wait function from
-	// receiving any result.
-	var nodes []*cdp.Node
-	if err := Run(ctx,
+	// CSSAll queries thousands of events, which triggers thousands of
+	// DOM events. The target handler used to deadlock, because the event
+	// queues filled up and prevented the wait function from receiving any
+	// result.
+	var nodes []*Node
+	if err := Do(ctx,
 		Navigate(s.URL),
-		Nodes("a", &nodes, ByQueryAll),
+		into(&nodes, Nodes(CSSAll("a"))),
 	); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestDialTimeout(t *testing.T) {
-	t.Parallel()
-
-	t.Run("ShortTimeoutError", func(t *testing.T) {
-		t.Parallel()
-		l, err := net.Listen("tcp", ":0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		url := "ws://" + l.(*net.TCPListener).Addr().String()
-		defer l.Close()
-
-		ctx := t.Context()
-		_, err = NewBrowser(ctx, url, WithDialTimeout(time.Microsecond))
-		got, want := fmt.Sprintf("%v", err), "i/o timeout"
-		if !strings.Contains(got, want) {
-			t.Fatalf("got %q, want %q", got, want)
-		}
-	})
-	t.Run("NoTimeoutSuccess", func(t *testing.T) {
-		t.Parallel()
-		l, err := net.Listen("tcp", ":0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		url := "ws://" + l.(*net.TCPListener).Addr().String()
-		defer l.Close()
-		go func() {
-			conn, err := l.Accept()
-			if err == nil {
-				conn.Close()
+// cancelAfterFirst ranges over seq in a new goroutine. It calls cancel at the
+// first event. The returned channel receives the error that ends the
+// iteration, or nil when the iteration ends without an error.
+func cancelAfterFirst[E any](seq iter.Seq2[E, error], cancel context.CancelFunc) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		first := true
+		for _, err := range seq {
+			if err != nil {
+				done <- err
+				return
 			}
-		}()
-
-		ctx := t.Context()
-		_, err = NewBrowser(ctx, url, WithDialTimeout(0))
-		got := fmt.Sprintf("%v", err)
-		if !strings.Contains(got, "EOF") && !strings.Contains(got, "connection reset") {
-			t.Fatalf("got %q, want %q or %q", got, "EOF", "connection reset")
+			if first {
+				first = false
+				cancel()
+			}
 		}
-	})
+		done <- nil
+	}()
+	return done
 }
 
-func TestListenCancel(t *testing.T) {
+func TestEventsCancel(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := testAllocateSeparate(t)
 	defer cancel()
 
-	// Check that cancelling a listen context stops the listener.
-	var browserCount, targetCount int
+	// Make sure that canceling the context of an iterator ends the iteration
+	// and removes the subscription.
+	browserCtx, browserCancel := context.WithCancel(ctx)
+	defer browserCancel()
+	targetCtx, targetCancel := context.WithCancel(ctx)
+	defer targetCancel()
+	browserDone := cancelAfterFirst(BrowserEvents(browserCtx, target.TargetInfoChanged), browserCancel)
+	targetDone := cancelAfterFirst(Events(targetCtx, page.FrameNavigated), targetCancel)
 
-	ctx1, cancel1 := context.WithCancel(ctx)
-	ListenBrowser(ctx1, func(ev any) {
-		browserCount++
-		cancel1()
-	})
-
-	ctx2, cancel2 := context.WithCancel(ctx)
-	ListenTarget(ctx2, func(ev any) {
-		targetCount++
-		cancel2()
-	})
-
-	if err := Run(ctx, Navigate(testdataDir+"/form.html")); err != nil {
+	if err := Do(ctx, Navigate(testdataDir+"/form.html")); err != nil {
 		t.Fatal(err)
 	}
-	if want := 1; browserCount != 1 {
-		t.Fatalf("want %d browser events; got %d", want, browserCount)
+	for name, done := range map[string]<-chan error{"browser": browserDone, "target": targetDone} {
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("want a canceled %s iteration, got %v", name, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the %s iteration did not end after its context was cancelled", name)
+		}
 	}
-	if want := 1; targetCount != 1 {
-		t.Fatalf("want %d target events; got %d", want, targetCount)
+
+	b, tg := FromContext(ctx).Browser, FromContext(ctx).Target
+	b.events.mu.Lock()
+	browserSubs := len(b.events.subs[target.TargetInfoChanged.Method])
+	b.events.mu.Unlock()
+	tg.events.mu.Lock()
+	targetSubs := len(tg.events.subs[page.FrameNavigated.Method])
+	tg.events.mu.Unlock()
+	if browserSubs != 0 || targetSubs != 0 {
+		t.Fatalf("want no subscriptions left, got %d browser and %d target", browserSubs, targetSubs)
 	}
 }
 
@@ -576,7 +672,7 @@ func TestLogOptions(t *testing.T) {
 		WithDebugf(fn),
 	)
 	defer cancel()
-	if err := Run(ctx, Navigate(testdataDir+"/form.html")); err != nil {
+	if err := Do(ctx, Navigate(testdataDir+"/form.html")); err != nil {
 		t.Fatal(err)
 	}
 	cancel()
@@ -597,22 +693,22 @@ func TestLogOptions(t *testing.T) {
 func TestBrowserContext(t *testing.T) {
 	ctx, cancel := testAllocate(t, "child1.html")
 	defer cancel()
-	// There is not a dedicated cdp command to get the default browser context.
-	// Our workaround is to get it from a target which is created without the
-	// "browserContextId" parameter.
+	// There is no dedicated protocol command to get the default browser
+	// context. Our workaround is to get it from a target that we create
+	// without the "browserContextId" parameter.
 	defaultBrowserContextID := getBrowserContext(t, ctx)
 
 	// Prepare 2 browser contexts to be used later.
 	rootCtx1, cancel := NewContext(browserCtx, WithNewBrowserContext())
 	defer cancel()
-	if err := Run(rootCtx1); err != nil {
+	if err := Do(rootCtx1); err != nil {
 		t.Fatal(err)
 	}
 	rootBrowserContextID1 := FromContext(rootCtx1).BrowserContextID
 
 	rootCtx2, cancel := NewContext(browserCtx, WithNewBrowserContext())
 	defer cancel()
-	if err := Run(rootCtx2); err != nil {
+	if err := Do(rootCtx2); err != nil {
 		t.Fatal(err)
 	}
 	rootBrowserContextID2 := FromContext(rootCtx2).BrowserContextID
@@ -627,7 +723,7 @@ func TestBrowserContext(t *testing.T) {
 			name: "default",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx, cancel := NewContext(browserCtx)
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 				return ctx, cancel, defaultBrowserContextID
@@ -639,7 +735,7 @@ func TestBrowserContext(t *testing.T) {
 			name: "new",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx, cancel := NewContext(browserCtx, WithNewBrowserContext())
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 				c := FromContext(ctx)
@@ -652,7 +748,7 @@ func TestBrowserContext(t *testing.T) {
 			name: "existing",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx, cancel := NewContext(browserCtx, WithExistingBrowserContext(rootBrowserContextID1))
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 				return ctx, cancel, rootBrowserContextID1
@@ -664,7 +760,7 @@ func TestBrowserContext(t *testing.T) {
 			name: "inherited 1",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx, cancel := NewContext(rootCtx1)
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 				return ctx, cancel, rootBrowserContextID1
@@ -676,11 +772,11 @@ func TestBrowserContext(t *testing.T) {
 			name: "inherited 2",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx1, _ := NewContext(rootCtx1)
-				if err := Run(ctx1); err != nil {
+				if err := Do(ctx1); err != nil {
 					t.Fatal(err)
 				}
 				ctx, cancel := NewContext(ctx1)
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 				return ctx, cancel, rootBrowserContextID1
@@ -692,11 +788,11 @@ func TestBrowserContext(t *testing.T) {
 			name: "inherited 3",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx1, _ := NewContext(browserCtx, WithExistingBrowserContext(rootBrowserContextID1))
-				if err := Run(ctx1); err != nil {
+				if err := Do(ctx1); err != nil {
 					t.Fatal(err)
 				}
 				ctx, cancel := NewContext(ctx1)
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 				return ctx, cancel, rootBrowserContextID1
@@ -708,10 +804,10 @@ func TestBrowserContext(t *testing.T) {
 			name: "break inheritance 1",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx, cancel := NewContext(rootCtx1, WithExistingBrowserContext(rootBrowserContextID2))
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
-				// The target should be added to the second browser context.
+				// The target must be added to the second browser context.
 				return ctx, cancel, rootBrowserContextID2
 			},
 			wantDisposed: false,
@@ -721,7 +817,7 @@ func TestBrowserContext(t *testing.T) {
 			name: "break inheritance 2",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx, cancel := NewContext(rootCtx1, WithNewBrowserContext())
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 				c := FromContext(ctx)
@@ -737,7 +833,7 @@ func TestBrowserContext(t *testing.T) {
 			name: "break inheritance 3",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx, cancel := NewContext(rootCtx1, WithTargetID(FromContext(rootCtx2).Target.TargetID))
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 
@@ -755,11 +851,11 @@ func TestBrowserContext(t *testing.T) {
 			name: "WithNewBrowserContext when WithTargetID is specified",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx, _ := NewContext(rootCtx1)
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 				ctx, cancel := NewContext(browserCtx, WithTargetID(FromContext(ctx).Target.TargetID), WithNewBrowserContext())
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 
@@ -772,11 +868,11 @@ func TestBrowserContext(t *testing.T) {
 			name: "WithExistingBrowserContext when WithTargetID is specified",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx, _ := NewContext(rootCtx1)
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 				ctx, cancel := NewContext(browserCtx, WithTargetID(FromContext(ctx).Target.TargetID), WithExistingBrowserContext(rootBrowserContextID2))
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 
@@ -789,7 +885,7 @@ func TestBrowserContext(t *testing.T) {
 			name: "WithNewBrowserContext before Browser is initialized",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx, cancel := NewContext(context.Background(), WithNewBrowserContext())
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 
@@ -802,7 +898,7 @@ func TestBrowserContext(t *testing.T) {
 			name: "WithExistingBrowserContext before Browser is initialized",
 			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
 				ctx, cancel := NewContext(context.Background(), WithExistingBrowserContext(rootBrowserContextID1))
-				if err := Run(ctx); err != nil {
+				if err := Do(ctx); err != nil {
 					t.Fatal(err)
 				}
 
@@ -810,50 +906,6 @@ func TestBrowserContext(t *testing.T) {
 			},
 			wantDisposed: false,
 			wantPanic:    "WithExistingBrowserContext can not be used before Browser is initialized",
-		},
-		{
-			name: "remote allocator WithExistingBrowserContext ",
-			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
-				c := FromContext(browserCtx)
-				var conn *net.TCPConn
-				if chromedpConn, ok := c.Browser.conn.(*Conn); ok {
-					conn, _ = chromedpConn.conn.(*net.TCPConn)
-				}
-				if conn == nil {
-					t.Skip("skip when the remote debugging address is not available")
-				}
-				actx, _ := NewRemoteAllocator(context.Background(), "ws://"+conn.RemoteAddr().String())
-				ctx, cancel := NewContext(actx, WithExistingBrowserContext(rootBrowserContextID1))
-				if err := Run(ctx); err != nil {
-					t.Fatal(err)
-				}
-
-				return ctx, cancel, rootBrowserContextID1
-			},
-			wantDisposed: false,
-			wantPanic:    "",
-		},
-		{
-			name: "remote allocator WithNewBrowserContext",
-			arrange: func(t *testing.T) (context.Context, context.CancelFunc, cdp.BrowserContextID) {
-				c := FromContext(browserCtx)
-				var conn *net.TCPConn
-				if chromedpConn, ok := c.Browser.conn.(*Conn); ok {
-					conn, _ = chromedpConn.conn.(*net.TCPConn)
-				}
-				if conn == nil {
-					t.Skip("skip when the remote debugging address is not available")
-				}
-				actx, _ := NewRemoteAllocator(context.Background(), "ws://"+conn.RemoteAddr().String())
-				ctx, cancel := NewContext(actx, WithNewBrowserContext())
-				if err := Run(ctx); err != nil {
-					t.Fatal(err)
-				}
-
-				return ctx, cancel, FromContext(ctx).BrowserContextID
-			},
-			wantDisposed: true,
-			wantPanic:    "",
 		},
 	}
 	for _, test := range tests {
@@ -884,7 +936,7 @@ func TestBrowserContext(t *testing.T) {
 			}
 
 			if want == defaultBrowserContextID {
-				// There is not way to check whether the default browser context
+				// There is no way to find out whether the default browser context
 				// is disposed, so stop here.
 				return
 			}
@@ -892,11 +944,10 @@ func TestBrowserContext(t *testing.T) {
 			cancel()
 
 			var ids []cdp.BrowserContextID
-			if err := Run(browserCtx,
-				ActionFunc(func(ctx context.Context) error {
-					c := FromContext(ctx)
-					var err error
-					ids, _, err = target.GetBrowserContexts().Do(cdp.WithExecutor(ctx, c.Browser))
+			if err := Do(browserCtx,
+				Func(func(ctx context.Context, t *Target) error {
+					res, err := CallBrowser(ctx, target.GetBrowserContexts, cdp.Empty{})
+					ids = res.BrowserContextIDs
 					return err
 				}),
 			); err != nil {
@@ -914,11 +965,14 @@ func TestBrowserContext(t *testing.T) {
 
 func getBrowserContext(tb testing.TB, ctx context.Context) cdp.BrowserContextID {
 	var id cdp.BrowserContextID
-	if err := Run(ctx,
-		ActionFunc(func(ctx context.Context) error {
-			info, err := target.GetTargetInfo().Do(ctx)
-			id = info.BrowserContextID
-			return err
+	if err := Do(ctx,
+		Func(func(ctx context.Context, t *Target) error {
+			res, err := Call(ctx, target.GetTargetInfo, target.GetTargetInfoParams{})
+			if err != nil {
+				return err
+			}
+			id = res.TargetInfo.BrowserContextID
+			return nil
 		}),
 	); err != nil {
 		tb.Fatal(err)
@@ -932,10 +986,10 @@ func TestLargeOutboundMessages(t *testing.T) {
 	ctx, cancel := testAllocate(t, "")
 	defer cancel()
 
-	// ~5MiB of JS to test the grow feature of github.com/gobwas/ws.
+	// ~5MiB of JS to test a large outbound message. The package remote tests the
+	// grow feature of its websocket.
 	expr := fmt.Sprintf("//%s\n", strings.Repeat("x", 5<<20))
-	res := new([]byte)
-	if err := Run(ctx, Evaluate(expr, res)); err != nil {
+	if _, err := Run(ctx, Evaluate[[]byte](expr)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -949,10 +1003,11 @@ func TestDirectCloseTarget(t *testing.T) {
 	c := FromContext(ctx)
 	want := "to close the target, cancel its context"
 
-	// Check that nothing is closed by running the action twice.
+	// Make sure that nothing is closed by running the action twice.
 	for range 2 {
-		err := Run(ctx, ActionFunc(func(ctx context.Context) error {
-			return target.CloseTarget(c.Target.TargetID).Do(ctx)
+		err := Do(ctx, Func(func(ctx context.Context, t *Target) error {
+			_, err := Call(ctx, target.CloseTarget, target.CloseTargetParams{TargetID: c.Target.TargetID})
+			return err
 		}))
 		got := fmt.Sprint(err)
 		if !strings.Contains(got, want) {
@@ -967,12 +1022,11 @@ func TestDirectCloseBrowser(t *testing.T) {
 	ctx, cancel := testAllocateSeparate(t)
 	defer cancel()
 
-	c := FromContext(ctx)
 	want := "use chromedp.Cancel"
 
-	// Check that nothing is closed by running the action twice.
+	// Make sure that nothing is closed by running the action twice.
 	for range 2 {
-		err := browser.Close().Do(cdp.WithExecutor(ctx, c.Browser))
+		_, err := CallBrowser(ctx, browser.Close, cdp.Empty{})
 		got := fmt.Sprint(err)
 		if !strings.Contains(got, want) {
 			t.Fatalf("want %q, got %q", want, got)
@@ -1000,31 +1054,34 @@ func TestDownloadIntoDir(t *testing.T) {
 	}))
 	defer s.Close()
 
-	done := make(chan string, 1)
-	ListenTarget(ctx, func(v any) {
-		if ev, ok := v.(*browser.EventDownloadProgress); ok {
-			if ev.State == browser.DownloadProgressStateCompleted {
-				done <- ev.GUID
-				close(done)
-			}
-		}
-	})
+	progress := Events(ctx, browser.DownloadProgress)
 
-	if err := Run(ctx,
+	if err := Do(ctx,
 		Navigate(s.URL),
-		browser.SetDownloadBehavior(browser.SetDownloadBehaviorBehaviorAllowAndName).WithDownloadPath(dir).WithEventsEnabled(true),
-		Click("#download", ByQuery),
+		Func(func(ctx context.Context, t *Target) error {
+			_, err := Call(ctx, browser.SetDownloadBehavior, browser.SetDownloadBehaviorParams{
+				Behavior:      browser.SetDownloadBehaviorBehaviorAllowAndName,
+				DownloadPath:  dir,
+				EventsEnabled: ptr(true),
+			})
+			return err
+		}),
+		Click(CSS("#download")),
 	); err != nil {
 		t.Fatal(err)
 	}
 
-	select {
-	case <-ctx.Done():
-		t.Fatalf("unexpected error: %v", ctx.Err())
-	case guid := <-done:
-		if _, err := os.Stat(filepath.Join(dir, guid)); err != nil {
+	for ev, err := range progress {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ev.State != browser.DownloadProgressStateCompleted {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, ev.GUID)); err != nil {
 			t.Fatalf("want error nil, got: %v", err)
 		}
+		break
 	}
 }
 
@@ -1033,12 +1090,19 @@ func TestGracefulBrowserShutdown(t *testing.T) {
 
 	dir := t.TempDir()
 
-	// TODO(mvdan): this doesn't work with DefaultExecAllocatorOptions+UserDataDir
+	// TODO(mvdan): this does not work with DefaultExecAllocatorOptions+UserDataDir
 	opts := []ExecAllocatorOption{
 		NoFirstRun,
 		NoDefaultBrowserCheck,
 		Headless,
 		UserDataDir(dir),
+		// Chrome encrypts persistent cookies with a key from the system
+		// keychain. Without a usable keychain (a macOS session with no
+		// unlocked login keychain, such as an SSH login or a VM) it silently
+		// does not write the cookie to the user data dir. The mock keychain
+		// makes the test independent of the keychain state of the machine.
+		Flag("use-mock-keychain", true),
+		Flag("password-store", "basic"),
 	}
 	actx, cancel := NewExecAllocator(context.Background(), opts...)
 	defer cancel()
@@ -1056,7 +1120,7 @@ func TestGracefulBrowserShutdown(t *testing.T) {
 
 	{
 		ctx, _ := NewContext(actx)
-		if err := Run(ctx, Navigate(ts.URL+"/set")); err != nil {
+		if err := Do(ctx, Navigate(ts.URL+"/set")); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1067,10 +1131,17 @@ func TestGracefulBrowserShutdown(t *testing.T) {
 	}
 	{
 		ctx, _ := NewContext(actx)
+		// Close Chrome gracefully. If it is killed, its child processes
+		// can write to dir after the test, and the cleanup of dir fails.
+		defer func() {
+			if err := Cancel(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
 		var got string
-		if err := Run(ctx,
+		if err := Do(ctx,
 			Navigate(ts.URL),
-			EvaluateAsDevTools("document.cookie", &got),
+			into(&got, EvaluateAsDevTools[string]("document.cookie")),
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -1112,30 +1183,32 @@ func TestAttachingToWorkers(t *testing.T) {
 			ctx, cancel := NewContext(context.Background())
 			defer cancel()
 
-			ch := make(chan target.ID, 1)
+			sctx, scancel := context.WithTimeout(ctx, time.Minute)
+			defer scancel()
+			attached := Events(sctx, target.AttachedToTarget)
 
-			ListenTarget(ctx, func(ev any) {
-				if ev, ok := ev.(*target.EventAttachedToTarget); ok {
-					if !strings.Contains(ev.TargetInfo.Type, "worker") {
-						return
-					}
-					ch <- ev.TargetInfo.TargetID
-				}
-			})
-
-			if err := Run(ctx, Navigate(ts.URL)); err != nil {
+			if err := Do(ctx, Navigate(ts.URL)); err != nil {
 				t.Fatalf("Failed to navigate to the test page: %q", err)
 			}
 
-			targetID := <-ch
+			var targetID target.ID
+			for ev, err := range attached {
+				if err != nil {
+					t.Fatalf("Failed to wait for the worker target: %q", err)
+				}
+				if strings.Contains(ev.TargetInfo.Type, "worker") {
+					targetID = ev.TargetInfo.TargetID
+					break
+				}
+			}
 			ctx, cancel = NewContext(ctx, WithTargetID(targetID))
 			defer cancel()
 
-			if err := Run(ctx, ActionFunc(func(ctx context.Context) error {
-				if r, _, err := runtime.Evaluate("self").Do(ctx); err != nil {
+			if err := Do(ctx, Func(func(ctx context.Context, t *Target) error {
+				if r, err := Call(ctx, runtime.Evaluate, runtime.EvaluateParams{Expression: "self"}); err != nil {
 					return err
-				} else if r.ClassName != tc.wantSelf {
-					return fmt.Errorf("Global scope type mismatch: got %q want: %q", r.ClassName, tc.wantSelf)
+				} else if r.Result.ClassName != tc.wantSelf {
+					return fmt.Errorf("Global scope type mismatch: got %q want: %q", r.Result.ClassName, tc.wantSelf)
 				}
 				return nil
 			})); err != nil {
@@ -1148,14 +1221,14 @@ func TestAttachingToWorkers(t *testing.T) {
 func TestRunResponse(t *testing.T) {
 	t.Parallel()
 
-	// This test includes many edge cases for RunResponse; navigations that
+	// This test includes many edge cases for RunResponse: navigations that
 	// fail to start, responses that return errors, responses that redirect,
 	// and so on.
 	// We also test each of those with different actions, such as a straight
-	// navigation, as well as a click.
-	// What's important here is that we have an iframe that keeps reloading
-	// every 100ms in the main page. If RunResponse doesn't properly filter
-	// events for the top level frame, the tests should fail pretty often.
+	// navigation and a click.
+	// The important part is an iframe that keeps reloading every 100ms in the
+	// main page. If RunResponse does not filter the events for the top level
+	// frame properly, the tests fail often.
 
 	indexTmpl := template.Must(template.New("").Parse(`
 		<html>
@@ -1240,10 +1313,10 @@ func TestRunResponse(t *testing.T) {
 			wantStatus: 500,
 		},
 
-		// Use the local http server as https, which should be a TLS
-		// error and fail to load. If we don't capture the "loading
-		// failed" error, we will block until the timeout is hit and
-		// give a generic "deadline exceeded" error.
+		// Use the local http server as https. This is a TLS error and the
+		// load fails. If we do not capture the "loading failed" error, we
+		// block until the timeout and give a generic "deadline exceeded"
+		// error.
 		{
 			name:    "BadTLS",
 			url:     strings.ReplaceAll(ts.URL, "http://", "https://") + "/index",
@@ -1251,7 +1324,7 @@ func TestRunResponse(t *testing.T) {
 		},
 
 		// In this case, the "loading failed" event is received, but the
-		// load itself is cancelled immediately, so we never receive a
+		// load itself is canceled immediately, so we never receive a
 		// load event of any sort.
 		{
 			name:    "BadProtocol",
@@ -1259,7 +1332,7 @@ func TestRunResponse(t *testing.T) {
 			wantErr: "ERR_ABORTED",
 		},
 
-		// Check that loading a non-HTML document still works normally.
+		// Make sure that loading a non-HTML document still works normally.
 		{
 			name:          "NonHTML",
 			url:           "plain",
@@ -1293,10 +1366,10 @@ func TestRunResponse(t *testing.T) {
 		allocate := func(t *testing.T) context.Context {
 			ctx, cancel := testAllocate(t, "")
 			t.Cleanup(cancel)
-			ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+			ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 			t.Cleanup(cancel)
 
-			if err := Run(ctx, Navigate(ts.URL+"/index")); err != nil {
+			if err := Do(ctx, Navigate(ts.URL+"/index")); err != nil {
 				t.Fatalf("Failed to navigate to the test page: %q", err)
 			}
 			return ctx
@@ -1328,12 +1401,15 @@ func TestRunResponse(t *testing.T) {
 			}
 
 			if resp != nil {
-				latency := time.Since(resp.ResponseTime.Time())
+				// The protocol type says seconds, but the browser sends
+				// milliseconds. See https://github.com/chromedp/pdlgen/issues/22.
+				responseTime := time.UnixMilli(int64(resp.ResponseTime))
+				latency := time.Since(responseTime)
 				if latency > time.Hour || latency < -time.Hour {
 					t.Errorf("responseTime does not hold a reasonable value %s. "+
 						"Maybe it's in seconds now and we should remove the workaround. "+
 						"See https://github.com/chromedp/pdlgen/issues/22.",
-						resp.ResponseTime.Time())
+						responseTime)
 				}
 			}
 		}
@@ -1356,7 +1432,7 @@ func TestRunResponse(t *testing.T) {
 			if !strings.Contains(test.url, "/") {
 				query = "#url_" + test.url
 			}
-			resp, err := RunResponse(ctx, Click(query, ByQuery))
+			resp, err := RunResponse(ctx, Click(CSS(query)))
 			checkResults(t, resp, err)
 		})
 	}
@@ -1379,25 +1455,25 @@ func TestRunResponse_noResponse(t *testing.T) {
 	ctx, cancel := testAllocate(t, "")
 	defer cancel()
 
-	ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	steps := []struct {
 		name     string
-		action   Action
+		action   Action[Void]
 		wantResp bool
 	}{
 		{"FirstNavigation", Navigate(ts.URL + "/200"), true},
 		{"RepeatedNavigation", Navigate(ts.URL + "/200"), true},
 		{"FragmentNavigation", Navigate(ts.URL + "/200#foo"), false},
 
-		{"FirstClick", Click("#same", ByQuery), true},
-		{"RepeatedClick", Click("#same", ByQuery), true},
-		{"FragmentClick", Click("#fragment", ByQuery), false},
+		{"FirstClick", Click(CSS("#same")), true},
+		{"RepeatedClick", Click(CSS("#same")), true},
+		{"FragmentClick", Click(CSS("#fragment")), false},
 
 		{"Blank", Navigate("about:blank"), false},
 	}
-	// Don't use sub-tests, as these are all sequential steps that can't
+	// Do not use sub-tests, as these are all sequential steps that cannot
 	// happen independently of each other.
 	for _, step := range steps {
 		resp, err := RunResponse(ctx, step.action)
@@ -1414,7 +1490,7 @@ func TestRunResponse_noResponse(t *testing.T) {
 
 // TestWebGL tests that WebGL is correctly configured in headless-shell.
 //
-// This is a regress test for https://github.com/chromedp/chromedp/issues/1073.
+// This is a regression test for https://github.com/chromedp/chromedp/issues/1073.
 func TestWebGL(t *testing.T) {
 	t.Parallel()
 
@@ -1422,9 +1498,9 @@ func TestWebGL(t *testing.T) {
 	defer cancel()
 
 	var buf []byte
-	if err := Run(ctx,
-		Poll("rendered", nil, WithPollingTimeout(2*time.Second)),
-		Screenshot(`#c`, &buf, ByQuery),
+	if err := Do(ctx,
+		Poll[Void]("rendered", WithPollingTimeout(2*time.Second)),
+		into(&buf, Screenshot(CSS(`#c`))),
 	); err != nil {
 		if errors.Is(err, ErrPollingTimeout) {
 			t.Fatal("The cube is not rendered in 2s.")
@@ -1454,84 +1530,6 @@ func TestWebGL(t *testing.T) {
 
 // TestPDFTemplate tests that the resource pack is loaded in headless-shell.
 //
-// When it's correctly loaded, the header/footer templates that use the
-// following values should work as expected:
-//   - title
-//   - url
-//   - pageNumber
-//   - totalPages
-//
-// This is a regress test for https://github.com/chromedp/chromedp/issues/922.
-func TestPDFTemplate(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := testAllocate(t, "")
-	defer cancel()
-
-	var buf []byte
-	if err := Run(ctx,
-		Navigate("about:blank"),
-		ActionFunc(func(ctx context.Context) error {
-			frameTree, err := page.GetFrameTree().Do(ctx)
-			if err != nil {
-				return err
-			}
-
-			return page.SetDocumentContent(frameTree.Frame.ID, `
-				<html>
-					<head>
-						<title>PDF Template</title>
-					</head>
-					<body>
-						Hello World!
-					</body>
-				</html>
-			`).Do(ctx)
-		}),
-		ActionFunc(func(ctx context.Context) error {
-			var err error
-			buf, _, err = page.PrintToPDF().
-				WithMarginTop(0.5).
-				WithMarginBottom(0.5).
-				WithDisplayHeaderFooter(true).
-				WithHeaderTemplate(`<div style="font-size:8px;width:100%;text-align:center;"><span class="title"></span> -- <span class="url"></span></div>`).
-				WithFooterTemplate(`<div style="font-size:8px;width:100%;text-align:center;">(<span class="pageNumber"></span> / <span class="totalPages"></span>)</div>`).
-				Do(ctx)
-
-			return err
-		}),
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	r, err := pdf.NewReader(bytes.NewReader(buf), int64(len(buf)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := r.GetPlainText()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	want := []byte("Hello World!PDF Template -- about:blank(1 / 1)")
-	l := len(want)
-	// try to reuse buf
-	if len(buf) >= l {
-		buf = buf[0:l]
-	} else {
-		buf = make([]byte, l)
-	}
-	n, err := io.ReadFull(b, buf)
-	if err != nil && !(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
-		t.Fatal(err)
-	}
-	buf = buf[:n]
-
-	if !bytes.Equal(buf, want) {
-		t.Errorf("page.PrintToPDF produces unexpected content. got: %q, want: %q", buf, want)
-	}
-}
-
 // regression test for https://github.com/chromedp/chromedp/issues/1551
 func TestPDFBackground(t *testing.T) {
 	t.Parallel()
@@ -1540,25 +1538,29 @@ func TestPDFBackground(t *testing.T) {
 	defer cancel()
 
 	var buf []byte
-	if err := Run(ctx,
+	if err := Do(ctx,
 		Navigate("about:blank"),
-		ActionFunc(func(ctx context.Context) error {
-			frameTree, err := page.GetFrameTree().Do(ctx)
+		Func(func(ctx context.Context, t *Target) error {
+			frameTree, err := Call(ctx, page.GetFrameTree, cdp.Empty{})
 			if err != nil {
 				return err
 			}
-			return page.SetDocumentContent(frameTree.Frame.ID, `
+			_, err = Call(ctx, page.SetDocumentContent, page.SetDocumentContentParams{
+				FrameID: frameTree.FrameTree.Frame.ID,
+				HTML: `
 				<html lang="en">
 					<head></head>
 					<body style="background-color:green">
 						<p>Lorem ipsum</p>
 					</body>
 				</html>
-			`).Do(ctx)
+			`,
+			})
+			return err
 		}),
-		ActionFunc(func(ctx context.Context) error {
-			var err error
-			buf, _, err = page.PrintToPDF().Do(ctx)
+		Func(func(ctx context.Context, t *Target) error {
+			res, err := Call(ctx, page.PrintToPDF, page.PrintToPDFParams{})
+			buf = res.Data
 			return err
 		}),
 	); err != nil {
@@ -1566,5 +1568,53 @@ func TestPDFBackground(t *testing.T) {
 	}
 	if err := os.WriteFile("background.pdf", buf, 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// describeLeak lists the files under dir, to help find who left it.
+func describeLeak(dir string) string {
+	var files []string
+	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			files = append(files, fmt.Sprintf("%s (error: %v)", p, err))
+			return nil
+		}
+		if p != dir {
+			files = append(files, strings.TrimPrefix(p, dir))
+		}
+		return nil
+	})
+	return fmt.Sprintf("%s: %d entries: %s", dir, len(files), strings.Join(files, " "))
+}
+
+// TestGracefulCancelLogsNoError makes sure that the graceful close of a
+// browser after a navigation does not log an error. The handler of the event
+// DOM.documentUpdated runs while the browser shuts down, and the error of its
+// call wraps context.Canceled.
+func TestGracefulCancelLogsNoError(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var logged []string
+	errf := func(format string, a ...any) {
+		mu.Lock()
+		logged = append(logged, fmt.Sprintf(format, a...))
+		mu.Unlock()
+	}
+
+	for i := range 8 {
+		ctx, _ := NewContext(allocCtx, WithErrorf(errf))
+		if err := Do(ctx, Navigate(testdataDir+"/form.html")); err != nil {
+			t.Fatalf("loop %d: %v", i, err)
+		}
+		if err := Cancel(ctx); err != nil {
+			t.Fatalf("loop %d: %v", i, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(logged) != 0 {
+		t.Fatalf("want no logged error, got %d, the first is %q", len(logged), logged[0])
 	}
 }

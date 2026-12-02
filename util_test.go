@@ -16,11 +16,11 @@ import (
 // dumpJS is a JavaScript snippet that dumps the passed element node in the
 // same text format as cdproto/cdp/Node.Dump.
 //
-// Used to verify that the DOM tree built by chromedp is the same as what
-// chrome itself sees.
+// Use it to make sure that the DOM tree of chromedp equals what chrome itself
+// sees.
 //
-// Note: written to be "line-by-line equivalent" with Node.Dump's
-// implementation.
+// Note: it is written to be "line-by-line equivalent" with the implementation
+// of Node.Dump.
 const dumpJS = `(function dump(n, prefix, indent, nodeIDs) {
 	if (n === null || typeof n !== 'object') {
 		return prefix + '<nil>';
@@ -141,11 +141,11 @@ func TestNodeOp(t *testing.T) {
 	defer cancel()
 
 	// get document root
-	var nodes []*cdp.Node
-	if err := Run(ctx,
+	var nodes []*Node
+	if err := Do(ctx,
 		Navigate(s.URL),
-		Nodes(`//*`, &nodes),
-		Nodes(`document`, &nodes, ByJSPath),
+		into(&nodes, Nodes(`//*`)),
+		into(&nodes, Nodes(JSPath(`document`))),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -168,16 +168,16 @@ func TestNodeOp(t *testing.T) {
 	prev := nodes[0].Dump("", "  ", false)
 	for i, test := range tests {
 		// modify tree
-		if err := Run(ctx,
-			ActionFunc(func(ctx context.Context) error {
+		if err := Do(ctx,
+			Func(func(ctx context.Context, t *Target) error {
 				id := strconv.Itoa(i + 2)
 				expr := fmt.Sprintf(insertJS, test.expr, test.q, `div`, `div`+id, `div`+id+` content`)
-				_, exp, err := runtime.Evaluate(expr).Do(ctx)
+				res, err := cdp.Call(ctx, t, runtime.Evaluate, runtime.EvaluateParams{Expression: expr})
 				if err != nil {
 					return err
 				}
-				if exp != nil {
-					return exp
+				if res.ExceptionDetails != nil {
+					return &ExceptionError{res.ExceptionDetails}
 				}
 				return nil
 			}),
@@ -185,22 +185,24 @@ func TestNodeOp(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// wait for events to propagate
-		time.Sleep(5 * time.Millisecond)
-
-		tree := nodes[0].Dump("", "  ", false)
+		// wait for the events to propagate: poll until the node tree matches
+		// the view of the browser. A fixed short sleep is not enough on a slow
+		// machine.
+		var tree, exp string
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			tree = nodes[0].Dump("", "  ", false)
+			if err := Do(ctx,
+				into(&exp, EvaluateAsDevTools[string](fmt.Sprintf(dumpJS, `document`, "", "  ", false))),
+			); err != nil {
+				t.Fatal(err)
+			}
+			if (tree != prev && tree == exp) || time.Now().After(deadline) {
+				break
+			}
+		}
 		if prev == tree {
 			t.Fatalf("test %d expected tree to change (prev == tree)\n-- PREV:\n%s\n-- TREE:\n%s\n--\n", i, prev, tree)
 		}
-
-		// retrieve browser's tree view
-		var exp string
-		if err := Run(ctx,
-			EvaluateAsDevTools(fmt.Sprintf(dumpJS, `document`, "", "  ", false), &exp),
-		); err != nil {
-			t.Fatal(err)
-		}
-
 		if exp != tree {
 			t.Errorf("test %d expected tree and node tree do not match:\n-- EXPECTED:\n%s\n-- GOT:\n%s\n--\n", i, exp, tree)
 		}

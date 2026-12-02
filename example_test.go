@@ -3,18 +3,19 @@ package chromedp_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/dom"
+	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/cdproto/target"
@@ -43,11 +44,11 @@ func ExampleTitle() {
 	`))
 	defer ts.Close()
 
-	var title string
-	if err := chromedp.Run(ctx,
-		chromedp.Navigate(ts.URL),
-		chromedp.Title(&title),
-	); err != nil {
+	if err := chromedp.Do(ctx, chromedp.Navigate(ts.URL)); err != nil {
+		log.Fatal(err)
+	}
+	title, err := chromedp.Run(ctx, chromedp.Title())
+	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println(title)
@@ -60,7 +61,7 @@ func ExampleRunResponse() {
 	ctx, cancel := chromedp.NewContext(context.Background())
 	defer cancel()
 
-	// This server simply shows the URL path as the page title, and contains
+	// This server shows the URL path as the page title, and contains
 	// a link that points to /foo.
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -73,45 +74,53 @@ func ExampleRunResponse() {
 
 	// The Navigate action already waits until a page loads, so Title runs
 	// once the page is ready.
-	var firstTitle string
-	if err := chromedp.Run(ctx,
-		chromedp.Navigate(ts.URL),
-		chromedp.Title(&firstTitle),
-	); err != nil {
+	if err := chromedp.Do(ctx, chromedp.Navigate(ts.URL)); err != nil {
+		log.Fatal(err)
+	}
+	firstTitle, err := chromedp.Run(ctx, chromedp.Title())
+	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("first title:", firstTitle)
 
-	// However, actions like Click don't always trigger a page navigation,
-	// so they don't wait for a page load directly. Wrapping them with
+	// However, actions like Click do not always trigger a page navigation,
+	// so they do not wait for a page load directly. Wrapping them with
 	// RunResponse does that waiting, and also obtains the HTTP response.
-	resp, err := chromedp.RunResponse(ctx, chromedp.Click("#foo", chromedp.ByID))
+	resp, err := chromedp.RunResponse(ctx, chromedp.Click(chromedp.ID("foo")))
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("second status code:", resp.Status)
 
-	// Grabbing the title again should work, as the page has finished
-	// loading once more.
-	var secondTitle string
-	if err := chromedp.Run(ctx, chromedp.Title(&secondTitle)); err != nil {
+	// Getting the title again works, because the page finished loading once
+	// more.
+	secondTitle, err := chromedp.Run(ctx, chromedp.Title())
+	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("second title:", secondTitle)
 
-	// Finally, it's always possible to wrap Navigate with RunResponse, if
-	// one wants the response information for that case too.
+	// You can also wrap Navigate with RunResponse to get the response
+	// information for that case too.
 	resp, err = chromedp.RunResponse(ctx, chromedp.Navigate(ts.URL+"/bar"))
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("third status code:", resp.Status)
 
+	// NavigateResponse is a shorter way to do the same.
+	resp, err = chromedp.Run(ctx, chromedp.NavigateResponse(ts.URL+"/baz"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("fourth status code:", resp.Status)
+
 	// Output:
 	// first title: /
 	// second status code: 200
 	// second title: /foo
 	// third status code: 200
+	// fourth status code: 200
 }
 
 func ExampleExecAllocator() {
@@ -119,7 +128,17 @@ func ExampleExecAllocator() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
+	defer func() {
+		// The child processes of Chrome can still write in the directory for
+		// a short time after the browser stops. Then RemoveAll fails with
+		// "directory not empty", so try again.
+		for range 50 {
+			if err := os.RemoveAll(dir); err == nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
 
 	opts := append(chromedp.DefaultExecAllocatorOptions[:],
 		chromedp.DisableGPU,
@@ -133,21 +152,14 @@ func ExampleExecAllocator() {
 	taskCtx, cancel := chromedp.NewContext(allocCtx, chromedp.WithLogf(log.Printf))
 	defer cancel()
 
-	// ensure that the browser process is started
-	if err := chromedp.Run(taskCtx); err != nil {
-		log.Fatal(err)
-	}
-
-	path := filepath.Join(dir, "DevToolsActivePort")
-	bs, err := os.ReadFile(path)
+	sum, err := chromedp.Run(taskCtx, chromedp.Evaluate[int](`1 + 2`))
 	if err != nil {
 		log.Fatal(err)
 	}
-	lines := bytes.Split(bs, []byte("\n"))
-	fmt.Printf("DevToolsActivePort has %d lines\n", len(lines))
+	fmt.Println(sum)
 
 	// Output:
-	// DevToolsActivePort has 2 lines
+	// 3
 }
 
 func ExampleNewContext_reuseBrowser() {
@@ -172,21 +184,23 @@ func ExampleNewContext_reuseBrowser() {
 	defer cancel()
 
 	// start the browser without a timeout
-	if err := chromedp.Run(ctx); err != nil {
+	if err := chromedp.Do(ctx); err != nil {
 		log.Fatal(err)
 	}
 
 	for i := range 2 {
 		func() {
-			ctx, cancel := context.WithTimeout(ctx, time.Second)
+			// A slow machine, such as a CI runner, can need more than a
+			// second.
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
 			ctx, cancel = chromedp.NewContext(ctx)
 			defer cancel()
-			var cookies string
-			if err := chromedp.Run(ctx,
-				chromedp.Navigate(ts.URL),
-				chromedp.Text("#cookies", &cookies),
-			); err != nil {
+			if err := chromedp.Do(ctx, chromedp.Navigate(ts.URL)); err != nil {
+				log.Fatal(err)
+			}
+			cookies, err := chromedp.Run(ctx, chromedp.Text("#cookies"))
+			if err != nil {
 				log.Fatal(err)
 			}
 			fmt.Printf("Cookies at i=%d: %q\n", i, cookies)
@@ -203,16 +217,16 @@ func ExampleNewContext_manyTabs() {
 	ctx1, cancel := chromedp.NewContext(context.Background())
 	defer cancel()
 
-	// ensure the first tab is created
-	if err := chromedp.Run(ctx1); err != nil {
+	// make sure that the first tab is created
+	if err := chromedp.Do(ctx1); err != nil {
 		log.Fatal(err)
 	}
 
 	// same browser, second tab
 	ctx2, _ := chromedp.NewContext(ctx1)
 
-	// ensure the second tab is created
-	if err := chromedp.Run(ctx2); err != nil {
+	// make sure that the second tab is created
+	if err := chromedp.Do(ctx2); err != nil {
 		log.Fatal(err)
 	}
 
@@ -227,7 +241,7 @@ func ExampleNewContext_manyTabs() {
 	// Same tab: false
 }
 
-func ExampleListenTarget_consoleLog() {
+func ExampleEvents_consoleLog() {
 	ctx, cancel := chromedp.NewContext(context.Background())
 	defer cancel()
 
@@ -242,32 +256,43 @@ func ExampleListenTarget_consoleLog() {
 	`))
 	defer ts.Close()
 
-	gotException := make(chan bool, 1)
-	chromedp.ListenTarget(ctx, func(ev any) {
-		switch ev := ev.(type) {
-		case *runtime.EventConsoleAPICalled:
-			fmt.Printf("* console.%s call:\n", ev.Type)
-			for _, arg := range ev.Args {
-				fmt.Printf("%s - %s\n", arg.Type, arg.Value)
-			}
-		case *runtime.EventExceptionThrown:
-			// Since ts.URL uses a random port, replace it.
-			s := ev.ExceptionDetails.Error()
-			s = strings.ReplaceAll(s, ts.URL, "<server>")
-			// V8 has changed the error messages for property access on null/undefined in version 9.3.310.
-			// see: https://chromium.googlesource.com/v8/v8/+/c0fd89c3c089e888c4f4e8582e56db7066fa779b
-			//      https://github.com/chromium/chromium/commit/1735cbf94c98c70ff7554a1e9e01bb9a4f91beb6
-			// The message is normalized to make it compatible with the versions before this change.
-			s = strings.ReplaceAll(s, "Cannot read property 'throwsException' of null", "Cannot read properties of null (reading 'throwsException')")
-			fmt.Printf("* %s\n", s)
-			gotException <- true
-		}
-	})
+	// Subscribe first. The subscriptions buffer the events, so the loops
+	// below see the events of the navigation although they start later.
+	console := chromedp.Events(ctx, runtime.ConsoleAPICalled)
+	exceptions := chromedp.Events(ctx, runtime.ExceptionThrown)
 
-	if err := chromedp.Run(ctx, chromedp.Navigate(ts.URL)); err != nil {
+	if err := chromedp.Do(ctx, chromedp.Navigate(ts.URL)); err != nil {
 		log.Fatal(err)
 	}
-	<-gotException
+
+	calls := 0
+	for ev, err := range console {
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("* console.%s call:\n", ev.Type)
+		for _, arg := range ev.Args {
+			fmt.Printf("%s - %s\n", arg.Type, arg.Value)
+		}
+		if calls++; calls == 2 {
+			break
+		}
+	}
+	for ev, err := range exceptions {
+		if err != nil {
+			log.Fatal(err)
+		}
+		// Since ts.URL uses a random port, replace it.
+		s := (&chromedp.ExceptionError{ExceptionDetails: ev.ExceptionDetails}).Error()
+		s = strings.ReplaceAll(s, ts.URL, "<server>")
+		// V8 changed the error messages for property access on null/undefined in version 9.3.310.
+		// see: https://chromium.googlesource.com/v8/v8/+/c0fd89c3c089e888c4f4e8582e56db7066fa779b
+		//      https://github.com/chromium/chromium/commit/1735cbf94c98c70ff7554a1e9e01bb9a4f91beb6
+		// The test normalizes the message to stay compatible with the versions before this change.
+		s = strings.ReplaceAll(s, "Cannot read property 'throwsException' of null", "Cannot read properties of null (reading 'throwsException')")
+		fmt.Printf("* %s\n", s)
+		break
+	}
 
 	// Output:
 	// * console.log call:
@@ -291,21 +316,21 @@ func ExampleWaitNewTarget() {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	// Grab the first spawned tab that isn't blank.
+	// Grab the first spawned tab that is not blank.
 	ch := chromedp.WaitNewTarget(ctx, func(info *target.Info) bool {
 		return info.URL != ""
 	})
-	if err := chromedp.Run(ctx,
+	if err := chromedp.Do(ctx,
 		chromedp.Navigate(ts.URL+"/first"),
-		chromedp.Click("#newtab", chromedp.ByID),
+		chromedp.Click(chromedp.ID("newtab")),
 	); err != nil {
 		log.Fatal(err)
 	}
 	newCtx, cancel := chromedp.NewContext(ctx, chromedp.WithTargetID(<-ch))
 	defer cancel()
 
-	var urlstr string
-	if err := chromedp.Run(newCtx, chromedp.Location(&urlstr)); err != nil {
+	urlstr, err := chromedp.Run(newCtx, chromedp.Location())
+	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("new tab's path:", strings.TrimPrefix(urlstr, ts.URL))
@@ -314,33 +339,34 @@ func ExampleWaitNewTarget() {
 	// new tab's path: /second
 }
 
-func ExampleListenTarget_acceptAlert() {
+func ExampleEvents_acceptAlert() {
 	ctx, cancel := chromedp.NewContext(context.Background())
 	defer cancel()
 
-	mux := http.NewServeMux()
-	mux.Handle("/second", writeHTML(``))
 	ts := httptest.NewServer(writeHTML(`
 <input id='alert' type='button' value='alert' onclick='alert("alert text");'/>
 	`))
 	defer ts.Close()
 
-	chromedp.ListenTarget(ctx, func(ev any) {
-		if ev, ok := ev.(*page.EventJavascriptDialogOpening); ok {
+	// The page waits for the dialog, and so does the Click below. A second
+	// goroutine closes the dialog.
+	dialogs := chromedp.Events(ctx, page.JavascriptDialogOpening)
+	go func() {
+		for ev, err := range dialogs {
+			if err != nil {
+				return
+			}
 			fmt.Println("closing alert:", ev.Message)
-			go func() {
-				if err := chromedp.Run(ctx,
-					page.HandleJavaScriptDialog(true),
-				); err != nil {
-					log.Fatal(err)
-				}
-			}()
+			_, err := chromedp.Call(ctx, page.HandleJavaScriptDialog, page.HandleJavaScriptDialogParams{Accept: true})
+			if err != nil {
+				log.Fatal(err)
+			}
 		}
-	})
+	}()
 
-	if err := chromedp.Run(ctx,
+	if err := chromedp.Do(ctx,
 		chromedp.Navigate(ts.URL),
-		chromedp.Click("#alert", chromedp.ByID),
+		chromedp.Click(chromedp.ID("alert")),
 	); err != nil {
 		log.Fatal(err)
 	}
@@ -365,13 +391,18 @@ function changeText() {
 	`))
 	defer ts.Close()
 
-	var outerBefore, outerAfter string
-	if err := chromedp.Run(ctx,
-		chromedp.Navigate(ts.URL),
-		chromedp.OuterHTML("#content", &outerBefore, chromedp.ByQuery),
-		chromedp.Click("#content", chromedp.ByQuery),
-		chromedp.OuterHTML("#content", &outerAfter, chromedp.ByQuery),
-	); err != nil {
+	if err := chromedp.Do(ctx, chromedp.Navigate(ts.URL)); err != nil {
+		log.Fatal(err)
+	}
+	outerBefore, err := chromedp.Run(ctx, chromedp.OuterHTML(chromedp.CSS("#content")))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := chromedp.Do(ctx, chromedp.Click(chromedp.CSS("#content"))); err != nil {
+		log.Fatal(err)
+	}
+	outerAfter, err := chromedp.Run(ctx, chromedp.OuterHTML(chromedp.CSS("#content")))
+	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("OuterHTML before clicking:")
@@ -390,14 +421,16 @@ func ExampleEmulate() {
 	ctx, cancel := chromedp.NewContext(context.Background())
 	defer cancel()
 
-	var buf []byte
-	if err := chromedp.Run(ctx,
+	if err := chromedp.Do(ctx,
 		chromedp.Emulate(device.IPhone7),
 		chromedp.Navigate(`https://duckduckgo.com/`),
-		chromedp.SendKeys(`input[name=q]`, "what's my user agent?\n"),
-		chromedp.WaitVisible(`#zci-answer`, chromedp.ByID),
-		chromedp.CaptureScreenshot(&buf),
+		chromedp.SendKeys(`textarea[name=q]`, "what's my user agent?\n"),
+		chromedp.WaitVisible(chromedp.ID(`zci-answer`)),
 	); err != nil {
+		log.Fatal(err)
+	}
+	buf, err := chromedp.Run(ctx, chromedp.CaptureScreenshot())
+	if err != nil {
 		log.Fatal(err)
 	}
 
@@ -405,25 +438,30 @@ func ExampleEmulate() {
 		log.Fatal(err)
 	}
 
-	// Output:
+	// This example uses a live website and writes a file, so it has no
+	// Output comment: go test builds it and does not run it. A live website
+	// can change or be slow, and the example made the tests fail on CI.
 }
 
 func ExamplePrintToPDF() {
 	ctx, cancel := chromedp.NewContext(context.Background())
 	defer cancel()
 
-	var buf []byte
-	if err := chromedp.Run(ctx,
-		chromedp.Navigate(`https://pkg.go.dev/github.com/chromedp/chromedp`),
-		chromedp.ActionFunc(func(ctx context.Context) error {
-			var err error
-			buf, _, err = page.PrintToPDF().
-				WithDisplayHeaderFooter(false).
-				WithLandscape(true).
-				Do(ctx)
-			return err
-		}),
-	); err != nil {
+	// A custom action sends the protocol command with cdp.Call. It returns
+	// the bytes of the PDF file.
+	printToPDF := func(ctx context.Context, t *chromedp.Target) ([]byte, error) {
+		res, err := cdp.Call(ctx, t, page.PrintToPDF, page.PrintToPDFParams{
+			DisplayHeaderFooter: ptr(false),
+			Landscape:           ptr(true),
+		})
+		return res.Data, err
+	}
+
+	if err := chromedp.Do(ctx, chromedp.Navigate(`https://pkg.go.dev/github.com/chromedp/chromedp`)); err != nil {
+		log.Fatal(err)
+	}
+	buf, err := chromedp.Run(ctx, printToPDF)
+	if err != nil {
 		log.Fatal(err)
 	}
 
@@ -431,10 +469,39 @@ func ExamplePrintToPDF() {
 		log.Fatal(err)
 	}
 
-	// Output:
+	// This example uses a live website and writes a file, so it has no
+	// Output comment: go test builds it and does not run it. A live website
+	// can change or be slow, and the example made the tests fail on CI.
 }
 
-func ExampleByJSPath() {
+func ExamplePrintToPDF_options() {
+	ctx, cancel := chromedp.NewContext(context.Background())
+	defer cancel()
+
+	if err := chromedp.Do(ctx, chromedp.Navigate(`https://pkg.go.dev/github.com/chromedp/chromedp`)); err != nil {
+		log.Fatal(err)
+	}
+	// The options replace the page.PrintToPDFParams of the example above.
+	buf, err := chromedp.Run(ctx, chromedp.PrintToPDF(
+		chromedp.PDFPaper(chromedp.PaperA4),
+		chromedp.PDFLandscape(),
+		chromedp.PDFMargin(0.5),
+		chromedp.PDFPrintBackground(),
+		chromedp.PDFFooterTemplate(`<div style="font-size:8px"><span class="pageNumber"></span> / <span class="totalPages"></span></div>`),
+	))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	if err := os.WriteFile("page.pdf", buf, 0o644); err != nil {
+		log.Fatal(err)
+	}
+
+	// This example uses a live website and writes a file, so it has no
+	// Output comment.
+}
+
+func ExampleJSPath() {
 	ctx, cancel := chromedp.NewContext(context.Background())
 	defer cancel()
 
@@ -445,22 +512,20 @@ func ExampleByJSPath() {
 	`))
 	defer ts.Close()
 
-	var ids []cdp.NodeID
-	var html string
-	if err := chromedp.Run(ctx,
-		chromedp.Navigate(ts.URL),
-		chromedp.NodeIDs(`document`, &ids, chromedp.ByJSPath),
-		chromedp.ActionFunc(func(ctx context.Context) error {
-			var err error
-			html, err = dom.GetOuterHTML().WithNodeID(ids[0]).Do(ctx)
-			return err
-		}),
-	); err != nil {
+	if err := chromedp.Do(ctx, chromedp.Navigate(ts.URL)); err != nil {
+		log.Fatal(err)
+	}
+	ids, err := chromedp.Run(ctx, chromedp.QueryNodeIDs(chromedp.JSPath(`document`)))
+	if err != nil {
+		log.Fatal(err)
+	}
+	res, err := chromedp.Call(ctx, dom.GetOuterHTML, dom.GetOuterHTMLParams{NodeID: ids[0]})
+	if err != nil {
 		log.Fatal(err)
 	}
 
 	fmt.Println("Outer HTML:")
-	fmt.Println(html)
+	fmt.Println(res.OuterHTML)
 
 	// Output:
 	// Outer HTML:
@@ -481,30 +546,34 @@ func ExampleFromNode() {
 	`))
 	defer ts.Close()
 
-	var nodes []*cdp.Node
-	if err := chromedp.Run(ctx,
-		chromedp.Navigate(ts.URL),
-		chromedp.Nodes("#section", &nodes, chromedp.ByQuery),
-	); err != nil {
+	if err := chromedp.Do(ctx, chromedp.Navigate(ts.URL)); err != nil {
+		log.Fatal(err)
+	}
+	nodes, err := chromedp.Run(ctx, chromedp.Nodes(chromedp.CSS("#section")))
+	if err != nil {
 		log.Fatal(err)
 	}
 	sectionNode := nodes[0]
 
-	var queryRoot, queryFromNode, queryNestedSelector string
-	if err := chromedp.Run(ctx,
-		// Queries run from the document root by default, so Text will
-		// pick the first node it finds.
-		chromedp.Text(".content", &queryRoot, chromedp.ByQuery),
+	// Queries run from the document root by default, so Text picks the
+	// first node that it finds.
+	queryRoot, err := chromedp.Run(ctx, chromedp.Text(chromedp.CSS(".content")))
+	if err != nil {
+		log.Fatal(err)
+	}
 
-		// We can specify a different node to run the query from; in
-		// this case, we can tailor the search within #section.
-		chromedp.Text(".content", &queryFromNode, chromedp.ByQuery, chromedp.FromNode(sectionNode)),
+	// We can choose a different node to run the query from. In this case,
+	// we can narrow the search to #section.
+	queryFromNode, err := chromedp.Run(ctx, chromedp.Text(chromedp.CSS(".content"), chromedp.FromNode(sectionNode)))
+	if err != nil {
+		log.Fatal(err)
+	}
 
-		// A CSS selector like "#section > .content" achieves the same
-		// here, but FromNode allows us to use a node obtained by an
-		// entirely separate step, allowing for custom logic.
-		chromedp.Text("#section > .content", &queryNestedSelector, chromedp.ByQuery),
-	); err != nil {
+	// A CSS selector like "#section > .content" achieves the same here. But
+	// FromNode accepts a node from an entirely separate step, so it allows
+	// custom logic.
+	queryNestedSelector, err := chromedp.Run(ctx, chromedp.Text(chromedp.CSS("#section > .content")))
+	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("Simple query from the document root:", queryRoot)
@@ -540,12 +609,12 @@ func Example_dump() {
 	s := fmt.Sprintf(expr, "thing", "a new thing!")
 
 	var buf bytes.Buffer
-	if err := chromedp.Run(ctx,
+	if err := chromedp.Do(ctx,
 		chromedp.Navigate(ts.URL),
 		chromedp.WaitVisible(`#content`),
-		chromedp.Evaluate(s, nil),
+		chromedp.Evaluate[chromedp.Void](s),
 		chromedp.WaitVisible(`#thing`),
-		chromedp.Dump(`document`, &buf, chromedp.ByJSPath),
+		chromedp.Dump(chromedp.JSPath(`document`), &buf),
 	); err != nil {
 		log.Fatal(err)
 	}
@@ -588,13 +657,17 @@ func Example_documentDump() {
 
 	s := fmt.Sprintf(expr, "thing", "a new thing!")
 
-	var nodes []*cdp.Node
-	if err := chromedp.Run(ctx,
-		chromedp.Navigate(ts.URL),
-		chromedp.Nodes(`document`, &nodes,
-			chromedp.ByJSPath, chromedp.Populate(-1, true)),
+	if err := chromedp.Do(ctx, chromedp.Navigate(ts.URL)); err != nil {
+		log.Fatal(err)
+	}
+	nodes, err := chromedp.Run(ctx, chromedp.Nodes(chromedp.JSPath(`document`),
+		chromedp.Populate(-1, true)))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := chromedp.Do(ctx,
 		chromedp.WaitVisible(`#content`),
-		chromedp.Evaluate(s, nil),
+		chromedp.Evaluate[chromedp.Void](s),
 		chromedp.WaitVisible(`#thing`),
 	); err != nil {
 		log.Fatal(err)
@@ -620,11 +693,11 @@ func ExampleFullScreenshot() {
 	ctx, cancel := chromedp.NewContext(context.Background())
 	defer cancel()
 
-	var buf []byte
-	if err := chromedp.Run(ctx,
-		chromedp.Navigate(`https://google.com`),
-		chromedp.FullScreenshot(&buf, 90),
-	); err != nil {
+	if err := chromedp.Do(ctx, chromedp.Navigate(`https://google.com`)); err != nil {
+		log.Fatal(err)
+	}
+	buf, err := chromedp.Run(ctx, chromedp.FullScreenshot(90))
+	if err != nil {
 		log.Fatal(err)
 	}
 
@@ -642,19 +715,15 @@ func ExampleEvaluate() {
 
 	// Ignore the result:
 	{
-		if err := chromedp.Run(ctx,
-			chromedp.Evaluate(`window.scrollTo(0, 100)`, nil),
-		); err != nil {
+		if err := chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](`window.scrollTo(0, 100)`)); err != nil {
 			log.Fatal(err)
 		}
 	}
 
 	// Receive a primary value:
 	{
-		var sum int
-		if err := chromedp.Run(ctx,
-			chromedp.Evaluate(`1+2`, &sum),
-		); err != nil {
+		sum, err := chromedp.Run(ctx, chromedp.Evaluate[int](`1+2`))
+		if err != nil {
 			log.Fatal(err)
 		}
 		fmt.Println(sum)
@@ -662,30 +731,22 @@ func ExampleEvaluate() {
 
 	// ErrJSUndefined:
 	{
-		var val int
-		if err := chromedp.Run(ctx,
-			chromedp.Evaluate(`undefined`, &val),
-		); err != nil {
+		if _, err := chromedp.Run(ctx, chromedp.Evaluate[int](`undefined`)); err != nil {
 			fmt.Println(err)
 		}
 	}
 
 	// ErrJSNull:
 	{
-		var val int
-		if err := chromedp.Run(ctx,
-			chromedp.Evaluate(`null`, &val),
-		); err != nil {
+		if _, err := chromedp.Run(ctx, chromedp.Evaluate[int](`null`)); err != nil {
 			fmt.Println(err)
 		}
 	}
 
 	// Accept undefined/null result:
 	{
-		var val *int
-		if err := chromedp.Run(ctx,
-			chromedp.Evaluate(`undefined`, &val),
-		); err != nil {
+		val, err := chromedp.Run(ctx, chromedp.Evaluate[*int](`undefined`))
+		if err != nil {
 			log.Fatal(err)
 		}
 		fmt.Println(val)
@@ -693,10 +754,8 @@ func ExampleEvaluate() {
 
 	// Receive an array value:
 	{
-		var val []int
-		if err := chromedp.Run(ctx,
-			chromedp.Evaluate(`[1,2]`, &val),
-		); err != nil {
+		val, err := chromedp.Run(ctx, chromedp.Evaluate[[]int](`[1,2]`))
+		if err != nil {
 			log.Fatal(err)
 		}
 		fmt.Println(val)
@@ -704,10 +763,8 @@ func ExampleEvaluate() {
 
 	// Map and Slice accept undefined/null:
 	{
-		var val []int
-		if err := chromedp.Run(ctx,
-			chromedp.Evaluate(`null`, &val),
-		); err != nil {
+		val, err := chromedp.Run(ctx, chromedp.Evaluate[[]int](`null`))
+		if err != nil {
 			log.Fatal(err)
 		}
 		fmt.Println("slice is nil:", val == nil)
@@ -715,10 +772,8 @@ func ExampleEvaluate() {
 
 	// Receive the raw bytes:
 	{
-		var buf []byte
-		if err := chromedp.Run(ctx,
-			chromedp.Evaluate(`alert`, &buf),
-		); err != nil {
+		buf, err := chromedp.Run(ctx, chromedp.Evaluate[[]byte](`alert`))
+		if err != nil {
 			log.Fatal(err)
 		}
 		fmt.Printf("%s\n", buf)
@@ -726,10 +781,8 @@ func ExampleEvaluate() {
 
 	// Receive the RemoteObject:
 	{
-		var res *runtime.RemoteObject
-		if err := chromedp.Run(ctx,
-			chromedp.Evaluate(`alert`, &res),
-		); err != nil {
+		res, err := chromedp.Run(ctx, chromedp.Evaluate[*runtime.RemoteObject](`alert`))
+		if err != nil {
 			log.Fatal(err)
 		}
 		if res.ObjectID != "" {
@@ -740,9 +793,274 @@ func ExampleEvaluate() {
 	// Output:
 	// 3
 	// encountered an undefined value
+	// encountered a null value
 	// <nil>
 	// [1 2]
 	// slice is nil: true
 	// {}
 	// objectId is present
+}
+
+func ExampleSelectable() {
+	ctx, cancel := chromedp.NewContext(context.Background())
+	defer cancel()
+
+	ts := httptest.NewServer(writeHTML(`
+<body>
+	<p id="a" class="item">first</p>
+	<p id="b" class="item">second</p>
+</body>
+	`))
+	defer ts.Close()
+
+	if err := chromedp.Do(ctx, chromedp.Navigate(ts.URL)); err != nil {
+		log.Fatal(err)
+	}
+
+	// The type of the selector chooses the lookup. A plain string is a
+	// Search, which takes a CSS selector, an XPath query or text.
+	plain, err := chromedp.Run(ctx, chromedp.Text("#a"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	// CSS selects the first match of a CSS selector.
+	css, err := chromedp.Run(ctx, chromedp.Text(chromedp.CSS(".item")))
+	if err != nil {
+		log.Fatal(err)
+	}
+	// CSSAll selects every match of a CSS selector.
+	all, err := chromedp.Run(ctx, chromedp.Nodes(chromedp.CSSAll(".item")))
+	if err != nil {
+		log.Fatal(err)
+	}
+	// ID selects the element with an id.
+	id, err := chromedp.Run(ctx, chromedp.Text(chromedp.ID("b")))
+	if err != nil {
+		log.Fatal(err)
+	}
+	// NodeIDs selects the nodes with these ids.
+	ids, err := chromedp.Run(ctx, chromedp.QueryNodeIDs(chromedp.CSSAll(".item")))
+	if err != nil {
+		log.Fatal(err)
+	}
+	byNodeIDs, err := chromedp.Run(ctx, chromedp.Text(chromedp.NodeIDs(ids[1:])))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Println(plain, css, len(all), id, byNodeIDs)
+
+	// A type outside of the Selectable set does not compile. Both calls
+	// below are errors at build time, not at run time:
+	//
+	//	chromedp.Click(42)
+	//	chromedp.Click(node)
+
+	// Output:
+	// first first 2 second second
+}
+
+func ExampleClick() {
+	ctx, cancel := chromedp.NewContext(context.Background())
+	defer cancel()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<head><title>%s</title></head><body><a id="next" href="/next">next</a></body>`, r.URL.Path)
+	}))
+	defer ts.Close()
+
+	// Click does not wait for a page load. So WaitEvent subscribes to the
+	// load event first, then runs the click, and returns the first event
+	// that comes after it. No event is lost between the click and the wait.
+	if err := chromedp.Do(ctx, chromedp.Navigate(ts.URL)); err != nil {
+		log.Fatal(err)
+	}
+	_, err := chromedp.Run(ctx, chromedp.WaitEvent(page.LoadEventFired, nil,
+		chromedp.Click(chromedp.ID("next"))))
+	if err != nil {
+		log.Fatal(err)
+	}
+	title, err := chromedp.Run(ctx, chromedp.Title())
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("title after the click:", title)
+
+	// Output:
+	// title after the click: /next
+}
+
+func ExampleSendKeys() {
+	ctx, cancel := chromedp.NewContext(context.Background())
+	defer cancel()
+
+	ts := httptest.NewServer(writeHTML(`
+<body>
+<form id="form"><input id="name" name="name"/><input id="color" name="color"/></form>
+</body>
+	`))
+	defer ts.Close()
+
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(ts.URL),
+		chromedp.SendKeys(chromedp.ID("name"), "Ada"),
+		chromedp.SetValue(chromedp.ID("color"), "green"),
+	); err != nil {
+		log.Fatal(err)
+	}
+	name, err := chromedp.Run(ctx, chromedp.Value(chromedp.ID("name")))
+	if err != nil {
+		log.Fatal(err)
+	}
+	color, err := chromedp.Run(ctx, chromedp.Value(chromedp.ID("color")))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(name, color)
+
+	// Output:
+	// Ada green
+}
+
+func ExampleEvents_network() {
+	ctx, cancel := chromedp.NewContext(context.Background())
+	defer cancel()
+
+	// The page has an image that does not exist.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		writeHTML(`<body><img src="/missing.png"/></body>`).ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	// Subscribe before the navigation. The loop below can start after it.
+	responses := chromedp.Events(ctx, network.ResponseReceived)
+
+	if err := chromedp.Do(ctx, chromedp.Navigate(ts.URL)); err != nil {
+		log.Fatal(err)
+	}
+	for ev, err := range responses {
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(strings.TrimPrefix(ev.Response.URL, ts.URL), ev.Response.Status)
+		if ev.Type == network.ResourceTypeImage {
+			break
+		}
+	}
+
+	// Output:
+	// / 200
+	// /missing.png 404
+}
+
+func ExampleCall() {
+	ctx, cancel := chromedp.NewContext(context.Background())
+	defer cancel()
+
+	ts := httptest.NewServer(writeHTML(`<title>called</title>`))
+	defer ts.Close()
+
+	// Any protocol command runs on the target of an action. The target is
+	// a cdp.Session, so cdp.Call takes it as is.
+	frameTree := func(ctx context.Context, t *chromedp.Target) (*page.FrameTree, error) {
+		res, err := cdp.Call(ctx, t, page.GetFrameTree, cdp.Empty{})
+		return res.FrameTree, err
+	}
+
+	if err := chromedp.Do(ctx, chromedp.Navigate(ts.URL)); err != nil {
+		log.Fatal(err)
+	}
+	tree, err := chromedp.Run(ctx, frameTree)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(strings.TrimPrefix(tree.Frame.URL, ts.URL) == "/")
+
+	// Outside an action, use chromedp.Call with the context.
+	res, err := chromedp.Call(ctx, page.GetFrameTree, cdp.Empty{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(res.FrameTree.Frame.ID == tree.Frame.ID)
+
+	// Output:
+	// true
+	// true
+}
+
+// oldTitle is an action of the previous version of chromedp. It has a Do
+// method.
+type oldTitle struct{ res *string }
+
+func (a oldTitle) Do(ctx context.Context) error {
+	res, err := chromedp.Call(ctx, runtime.Evaluate, runtime.EvaluateParams{
+		Expression:    "document.title",
+		ReturnByValue: ptr(true),
+	})
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(res.Result.Value, a.res)
+}
+
+func ExampleLegacy() {
+	ctx, cancel := chromedp.NewContext(context.Background())
+	defer cancel()
+
+	ts := httptest.NewServer(writeHTML(`<title>old action</title>`))
+	defer ts.Close()
+
+	var title string
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(ts.URL),
+		chromedp.Legacy(oldTitle{&title}),
+	); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(title)
+
+	// Output:
+	// old action
+}
+
+// This example opens a visible window and waits until the user closes it. The
+// variable CHROMEDP_VISIBLEWINDOW=1 has the same effect as the option.
+func ExampleWithVisibleWindow() {
+	ctx, cancel := chromedp.NewContext(context.Background(), chromedp.WithVisibleWindow())
+	defer cancel()
+
+	if err := chromedp.Do(ctx, chromedp.Navigate("https://example.com")); err != nil {
+		log.Fatal(err)
+	}
+	// Block until the user closes the window.
+	chromedp.WaitClosed(ctx)
+}
+
+// This example shows the allocator options. They work with NewExecAllocator,
+// when the program makes its own allocator.
+func ExampleVisibleWindow() {
+	opts := append(chromedp.DefaultExecAllocatorOptions[:],
+		chromedp.VisibleWindow,
+		chromedp.Flag("auto-open-devtools-for-tabs", true),
+	)
+	allocCtx, cancel := chromedp.NewExecAllocator(context.Background(), opts...)
+	defer cancel()
+	ctx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+
+	if err := chromedp.Do(ctx, chromedp.Navigate("https://example.com")); err != nil {
+		log.Fatal(err)
+	}
+	chromedp.WaitClosed(ctx)
+}
+
+// ptr returns a pointer to a copy of v. It sets the optional fields of the
+// protocol types, which are pointers.
+func ptr[T any](v T) *T {
+	return &v
 }

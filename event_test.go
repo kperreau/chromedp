@@ -1,9 +1,14 @@
 package chromedp
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/chromedp/cdproto"
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/target"
 )
@@ -118,9 +123,16 @@ func TestCloseDialog(t *testing.T) {
 			ctx, cancel := testAllocate(t, "")
 			defer cancel()
 
-			ListenTarget(ctx, func(ev any) {
-				switch e := ev.(type) {
-				case *page.EventJavascriptDialogOpening:
+			tctx, tcancel := context.WithTimeout(ctx, 30*time.Second)
+			defer tcancel()
+			opening := Events(tctx, page.JavascriptDialogOpening)
+			closed := Events(tctx, page.JavascriptDialogClosed)
+
+			go func() {
+				for e, err := range opening {
+					if err != nil {
+						return
+					}
 					if e.Type != test.dialogType {
 						t.Errorf("expected dialog type to be %q, got: %q", test.dialogType, e.Type)
 					}
@@ -128,30 +140,40 @@ func TestCloseDialog(t *testing.T) {
 						t.Errorf("expected dialog message to be %q, got: %q", test.want, e.Message)
 					}
 
-					task := page.HandleJavaScriptDialog(test.accept)
-					if test.promptText != "" {
-						task = task.WithPromptText(test.promptText)
-					}
+					// Handle the dialog from another goroutine than the one
+					// that receives the events.
 					go func() {
-						if err := Run(ctx, task); err != nil {
+						if err := Do(ctx, Func(func(ctx context.Context, t *Target) error {
+							_, err := cdp.Call(ctx, t, page.HandleJavaScriptDialog, page.HandleJavaScriptDialogParams{
+								Accept:     test.accept,
+								PromptText: test.promptText,
+							})
+							return err
+						})); err != nil && tctx.Err() == nil {
 							t.Error(err)
 						}
 					}()
-				case *page.EventJavascriptDialogClosed:
-					if e.Result != test.accept {
-						t.Errorf("expected result to be %t, got %t", test.accept, e.Result)
-					}
-					if e.UserInput != test.promptText {
-						t.Errorf("expected user input to be %q, got %q", test.promptText, e.UserInput)
-					}
 				}
-			})
+			}()
 
-			if err := Run(ctx,
+			if err := Do(ctx,
 				Navigate(testdataDir+"/dialog.html"),
-				Click(test.sel, ByID, NodeVisible),
+				Click(ID(test.sel), NodeVisible),
 			); err != nil {
 				t.Fatal(err)
+			}
+
+			for e, err := range closed {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if e.Result != test.accept {
+					t.Errorf("expected result to be %t, got %t", test.accept, e.Result)
+				}
+				if e.UserInput != test.promptText {
+					t.Errorf("expected user input to be %q, got %q", test.promptText, e.UserInput)
+				}
+				break
 			}
 		})
 	}
@@ -166,20 +188,78 @@ func TestWaitNewTarget(t *testing.T) {
 	ch := WaitNewTarget(ctx, func(info *target.Info) bool {
 		return info.URL != ""
 	})
-	if err := Run(ctx, Click("#new-tab", ByID)); err != nil {
+	if err := Do(ctx, Click(ID("new-tab"))); err != nil {
 		t.Fatal(err)
 	}
 	blankCtx, cancel := NewContext(ctx, WithTargetID(<-ch))
 	defer cancel()
 
 	var urlstr string
-	if err := Run(blankCtx,
-		Location(&urlstr),
-		WaitVisible(`#form`, ByID),
+	if err := Do(blankCtx,
+		into(&urlstr, Location()),
+		WaitVisible(ID(`form`)),
 	); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasSuffix(urlstr, "form.html") {
 		t.Errorf("want to be on form.html, at %q", urlstr)
+	}
+}
+
+func TestSubscribe(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := testAllocate(t, "")
+	defer cancel()
+	if err := Do(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	tctx, tcancel := context.WithTimeout(ctx, 10*time.Second)
+	defer tcancel()
+
+	// The subscription starts when Events returns, so the event of the
+	// navigation below is not lost before the loop starts.
+	events := cdp.Events(tctx, FromContext(ctx).Target, page.LoadEventFired)
+	if err := Do(ctx, Func(func(ctx context.Context, t *Target) error {
+		_, err := cdp.Call(ctx, t, page.Navigate, page.NavigateParams{URL: testdataDir + "/form.html"})
+		return err
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	for ev, err := range events {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Timestamp == 0 {
+			t.Error("the load event has no timestamp")
+		}
+		return
+	}
+	t.Error("the subscription ended without a load event")
+}
+
+func TestCallInvalidContext(t *testing.T) {
+	t.Parallel()
+
+	if _, err := Call(context.Background(), page.GetFrameTree, cdp.Empty{}); err != ErrInvalidContext {
+		t.Errorf("Call: got error %v, want %v", err, ErrInvalidContext)
+	}
+	if _, err := CallBrowser(context.Background(), target.GetTargets, target.GetTargetsParams{}); err != ErrInvalidContext {
+		t.Errorf("CallBrowser: got error %v, want %v", err, ErrInvalidContext)
+	}
+}
+
+func TestCallBrowserError(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := testAllocate(t, "")
+	defer cancel()
+
+	_, err := CallBrowser(ctx, target.CloseTarget, target.CloseTargetParams{TargetID: "no-such-target"})
+	var cdpErr *cdproto.Error
+	if !errors.As(err, &cdpErr) {
+		t.Errorf("got error %v (%T), want a *cdproto.Error", err, err)
 	}
 }
